@@ -10,7 +10,64 @@ D_fetus ≈ D_uterus = D_PET (internal, MIRD) + D_CT (external, SSDE)
 
 ![screenshot](docs/images/screenshot.png)
 
-*Screenshot: synthetic water-cylinder phantom from the module self-test.*
+*Screenshot: built-in test phantom (Advanced → Load test phantom).*
+
+## Installation (from this repository)
+
+Requirements: [3D Slicer](https://download.slicer.org) 5.x (tested with 5.12.3). Nothing else
+to install: the module only uses packages bundled with Slicer (numpy, scipy, pydicom).
+
+### 1. Get the code
+
+Either clone the repository:
+
+```bash
+git clone https://github.com/HarlleyHauradou/SlicerFetalDosimetry.git
+```
+
+or download it as a ZIP (**Code → Download ZIP** on GitHub) and extract it. The extracted
+folder is called `SlicerFetalDosimetry-main`.
+
+The folder to give to Slicer is the **inner `FetalDosimetry` folder**, the one that contains
+`FetalDosimetry.py`:
+
+```
+SlicerFetalDosimetry/            (or SlicerFetalDosimetry-main/)
+├── FetalDosimetry/              ← select this folder
+│   ├── FetalDosimetry.py
+│   ├── FetalDosimetryLib/
+│   └── Resources/
+├── docs/
+└── tests/
+```
+
+Keep the folder in a permanent place (not in Downloads or a temporary folder): Slicer loads
+the module from there every time it starts.
+
+### 2. Add the module to Slicer
+
+1. Open Slicer and go to **Edit → Application Settings** (on macOS it may be under the
+   **Slicer** menu).
+2. Choose **Modules** in the left list.
+3. Next to **Additional module paths**, click **Add** (or drag the folder into the list)
+   and select the `FetalDosimetry` folder shown above.
+4. Click **OK** and **restart Slicer** when asked.
+
+Alternative: drag the `FetalDosimetry` folder onto the Slicer main window and confirm
+**Add Python scripted modules to the application**.
+
+### 3. Open the module
+
+After the restart the module is in the module list under **Nuclear Medicine → Fetal
+Dosimetry** (or type *Fetal* in the module search box, the magnifier next to *Modules*).
+
+To try it without patient data, open **Advanced → Load test phantom** and click
+**Compute fetal dose**.
+
+### Updating
+
+With git, run `git pull` in the repository folder; with the ZIP, replace the folder with the
+new one at the same place. Restart Slicer afterwards.
 
 ## Module: Fetal Dosimetry (category *Nuclear Medicine*)
 
@@ -114,12 +171,6 @@ python -m pytest tests
 ```
 
 Inside Slicer: Developer mode → module panel → *Reload and Test*.
-
-## Publishing to the Slicer Extensions Index
-
-`docs/ExtensionsIndex/SlicerFetalDosimetry.json` is the catalog entry to add to
-[Slicer/ExtensionsIndex](https://github.com/Slicer/ExtensionsIndex) in a pull request,
-after the screenshot `docs/images/screenshot.png` is committed.
 
 ## References
 
