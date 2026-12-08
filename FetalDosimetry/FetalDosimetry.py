@@ -29,7 +29,7 @@ from slicer.ScriptedLoadableModule import (ScriptedLoadableModule, ScriptedLoada
 from slicer.util import VTKObservationMixin
 
 import FetalDosimetryLib
-from FetalDosimetryLib import dicom_ma, logic as logic_module, mird, ssde
+from FetalDosimetryLib import dicom_ma, figure, logic as logic_module, mird, ssde
 
 NO_S = "(no S value)"
 COL_NAME, COL_CTDI, COL_ZSTART, COL_ZEND, COL_MA = range(5)
@@ -248,6 +248,7 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.exportPdfButton.connect("clicked()", self.onExportPdf)
 
         self.onRadionuclideChanged(self.nuclideCombo.currentText)
+        self.autoSelectVolumes()
         self.onSegmentationChanged(self.segSelector.currentNode())
         self.onCtChanged(self.ctSelector.currentNode())
 
@@ -255,8 +256,24 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.removeObservers()
 
     def enter(self):
+        self.autoSelectVolumes()
         self.refreshSegments()
         self.fillFirstAcquisition()
+
+    def autoSelectVolumes(self):
+        """Pick the PET (PT, BQML) and CT volumes by DICOM modality when the current choice is
+        empty or of the wrong modality. Volumes not loaded from DICOM are left alone."""
+        for selector, modality, units in ((self.petSelector, "PT", "BQML"),
+                                          (self.ctSelector, "CT", None)):
+            node = selector.currentNode()
+            current = self.logic.modality(node) if node else None
+            okUnits = units is None or (node is not None and
+                                        (self.logic.petUnits(node) or "").upper() == units)
+            if node is not None and (current is None or (current == modality and okUnits)):
+                continue
+            found = self.logic.findVolume(modality, units)
+            if found is not None:
+                selector.setCurrentNode(found)
 
     # ------------------------------------------------------ radiopharmaceutical
     def onRadionuclideChanged(self, name):
@@ -517,6 +534,10 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             slicer.util.errorDisplay("Step 1: select the PET volume, the CT volume and the "
                                      "segmentation.")
             return
+        problems = self.logic.checkInputs(pet, ct)
+        if problems:
+            slicer.util.errorDisplay("Step 1: " + " ".join(problems))
+            return
         if not self.sFactors:
             slicer.util.errorDisplay("Step 2: no S table for this radionuclide. Choose one under "
                                      "Advanced.")
@@ -545,7 +566,7 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 phantomMass[0] if phantomMass else 1.0, mird.SOFT_TISSUE_DENSITY_G_ML,
                 self.correctSelf.checked)
             phantomCm = 32 if self.phantomCombo.currentIndex == 0 else 16
-            self.lastCt = self.logic.computeCt(ct, seg, targetSegId, series, phantomCm)
+            self.lastCt = self.logic.computeCt(ct, seg, targetSegId, series, phantomCm, pet)
             zero = [s.name for s in self.lastCt.series if s.covers and s.local.ctdivol_series <= 0]
             petTable, ctTable = self.logic.writeTables(self.lastPet, self.lastCt)
             self.petView.setMRMLTableNode(petTable)
@@ -566,7 +587,7 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 f"Central slice: body area {we.area_cm2:.1f} cm², mean {we.mean_hu:.1f} HU, "
                 f"Dw = {we.dw_cm:.2f} cm (mean over uterus {c.dw_mean_cm:.2f} cm), "
                 f"f({c.phantom_cm} cm) = {c.conversion_factor:.3f}.")
-        warn = []
+        warn = list(c.warnings)
         if p.missing_s:
             warn.append("Sources without S value, not included: " + ", ".join(p.missing_s))
         if zeroCtdi:
@@ -579,16 +600,20 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def reportMeta(self):
         nuclide = self.nuclideCombo.currentText
+        mass = self.phantomMasses.get(mird.normalize_name(self.targetEntry() or ""))
+        sources = sorted({e for e in self.sourceMap().values()})
         return {
             "Date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
-            "PET volume": self.petSelector.currentNode().GetName(),
-            "CT volume": self.ctSelector.currentNode().GetName(),
-            "Segmentation": self.segSelector.currentNode().GetName(),
-            "Radionuclide": f"{nuclide} (T½ = {self.halfLifeMin():.6g} min)",
-            "S table": os.path.basename(self.sPathInUse or "-"),
-            "Phantom target mass": self.targetMassLabel.text,
-            "Self-dose mass correction": "yes" if self.correctSelf.checked else "no",
-            "CTDIvol phantom": self.phantomCombo.currentText,
+            "PET": self.logic.volumeLabel(self.petSelector.currentNode()),
+            "CT": self.logic.volumeLabel(self.ctSelector.currentNode()),
+            "Radionuclide": f"{nuclide}, T½ = {self.halfLifeMin():.6g} min (ICRP 107)",
+            "S values": ("OpenDose, ICRP 110 adult female" if self.sPathInUse and
+                         os.path.dirname(self.sPathInUse).endswith("s_factors")
+                         else os.path.basename(self.sPathInUse or "–")),
+            "Source organs": ", ".join(sources),
+            "Phantom uterus mass": (f"{mass[0]:g} g" if mass else "–") +
+                                   (" (self-dose corrected)" if self.correctSelf.checked else ""),
+            "CTDI phantom": self.phantomCombo.currentText,
         }
 
     def onExportCsv(self):
@@ -610,7 +635,7 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     # ------------------------------------------------------------ reload
     def onReload(self):
         """Also reload the FetalDosimetryLib package (Developer mode 'Reload')."""
-        for mod in (mird, ssde, dicom_ma, logic_module, FetalDosimetryLib):
+        for mod in (mird, ssde, dicom_ma, figure, logic_module, FetalDosimetryLib):
             importlib.reload(mod)
         ScriptedLoadableModuleWidget.onReload(self)
 
@@ -639,27 +664,32 @@ class FetalDosimetryTest(ScriptedLoadableModuleTest):
     def test_SyntheticPhantom(self):
         """Water cylinder CT, uniform PET, uterus, bladder and gallbladder spheres."""
         self.delayDisplay("Building synthetic phantom")
-        shape = (60, 80, 80)                       # k, j, i
+        shape = (60, 100, 100)                     # k, j, i
         spacing = 5.0
         k, j, i = np.ogrid[:shape[0], :shape[1], :shape[2]]
-        cx = (shape[2] - 1) / 2.0
-        r = np.hypot((i - cx) * spacing, (j - cx) * spacing)
+        cx, cy = (shape[2] - 1) / 2.0, 42.0        # body above the centre, table below
+        ell = ((i - cx) * spacing / 170.0) ** 2 + ((j - cy) * spacing / 120.0) ** 2
+        body2d = ell <= 1.0
         ct = np.full(shape, -1000.0, dtype=np.float32)
-        ct[np.broadcast_to(r <= 150.0, shape)] = 0.0
+        ct[np.broadcast_to(body2d, shape)] = 40.0                      # soft tissue
+        ct[np.broadcast_to(body2d & (ell > 0.8), shape)] = -100.0      # subcutaneous fat
+        ct[:, 70:73, 10:90] = 300.0                                    # table (removed for Dw)
+        cy0 = cy
 
-        def sphere(kc, radius_mm, ic=cx):
-            return ((k - kc) * spacing) ** 2 + ((j - cx) * spacing) ** 2 + \
+        def sphere(kc, radius_mm, ic=cx, jc=cy0):
+            return ((k - kc) * spacing) ** 2 + ((j - jc) * spacing) ** 2 + \
                    ((i - ic) * spacing) ** 2 <= radius_mm ** 2
 
-        uterus = sphere(30, 40.0)
-        bladder = sphere(18, 20.0) & ~uterus
-        gallbladder = sphere(50, 15.0, cx + 15)
+        uterus = sphere(30, 45.0, jc=cy0 - 4)
+        bladder = sphere(18, 22.0, jc=cy0 + 6) & ~uterus
+        gallbladder = sphere(50, 15.0, cx - 15)
         labels = np.zeros(shape, dtype=np.int16)
         labels[uterus] = 1
         labels[bladder] = 2
         labels[gallbladder] = 3
-        pet = np.full(shape, 1000.0, dtype=np.float32)
-        pet[uterus] = 2000.0
+        pet = np.zeros(shape, dtype=np.float32)
+        pet[np.broadcast_to(body2d, shape)] = 1500.0
+        pet[uterus] = 2600.0
         pet[bladder] = 40000.0
 
         ijkToRas = vtk.vtkMatrix4x4()
@@ -685,16 +715,22 @@ class FetalDosimetryTest(ScriptedLoadableModuleTest):
                                sFactors)
         voxelMl = spacing ** 3 / 1000.0
         expected = mird.target_dose(
-            [mird.SourceStats("uterus", uterus.sum() * voxelMl, 2000.0),
+            [mird.SourceStats("uterus", uterus.sum() * voxelMl, 2600.0),
              mird.SourceStats("urinary bladder", bladder.sum() * voxelMl, 40000.0)], sFactors)
         self.assertAlmostEqual(petRes.total_mgy / expected.total_mgy, 1.0, places=2)
 
         sliceS = -400.0 + 30 * spacing
         series = [logic_module.CtSeries("whole body", 4.0, 0.0, -400.0),
                   logic_module.CtSeries("thorax", 10.0, 0.0, -100.0)]
-        ctRes = lg.computeCt(ctNode, segNode, ids[0], series)
+        ctRes = lg.computeCt(ctNode, segNode, ids[0], series, petVolumeNode=petNode)
         self.assertAlmostEqual(ctRes.central_s, sliceS, delta=spacing)
-        self.assertAlmostEqual(ctRes.water_eq_central.dw_cm, 30.0, delta=0.5)
+        expectedDw = ssde.water_equivalent_diameter(ct[30], (spacing, spacing)).dw_cm
+        self.assertAlmostEqual(ctRes.water_eq_central.dw_cm, expectedDw, places=3)
+        self.assertTrue(20 < expectedDw < 35)              # table excluded
+        self.assertEqual(ctRes.warnings, [])
+        rgb = ctRes.central_rgb
+        self.assertEqual(rgb.shape[0], rgb.shape[1])       # square, cropped to the body
+        self.assertTrue(rgb.shape[0] < 2 * shape[1])
         self.assertTrue(ctRes.series[0].covers)
         self.assertFalse(ctRes.series[1].covers)
         self.assertAlmostEqual(ctRes.total_mgy,

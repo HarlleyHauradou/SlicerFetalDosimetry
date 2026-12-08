@@ -154,6 +154,7 @@ class MirdResult:
     target_volume_ml: float
     target_mass_g: float
     decay_constant_per_s: float
+    phantom_target_mass_g: float = ICRP110_FEMALE_UTERUS_MASS_G
     sources: list = field(default_factory=list)
     missing_s: list = field(default_factory=list)   # sources found in the image without S value
 
@@ -181,7 +182,8 @@ def target_dose(stats, s_factors, target="uterus", half_life_min=F18_HALF_LIFE_M
     s_factors = {normalize_name(k): v for k, v in s_factors.items()}
 
     result = MirdResult(target=target_key, target_volume_ml=target_volume,
-                        target_mass_g=target_volume * density_g_ml, decay_constant_per_s=lam)
+                        target_mass_g=target_volume * density_g_ml, decay_constant_per_s=lam,
+                        phantom_target_mass_g=phantom_target_mass_g)
     for s in stats:
         if s.name not in s_factors:
             result.missing_s.append(s.name)

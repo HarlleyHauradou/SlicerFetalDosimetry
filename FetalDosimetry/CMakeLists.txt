@@ -8,6 +8,7 @@ set(MODULE_PYTHON_SCRIPTS
   FetalDosimetryLib/mird.py
   FetalDosimetryLib/ssde.py
   FetalDosimetryLib/dicom_ma.py
+  FetalDosimetryLib/figure.py
   FetalDosimetryLib/logic.py
   )
 

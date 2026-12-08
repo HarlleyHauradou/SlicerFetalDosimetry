@@ -20,7 +20,7 @@ import slicer
 import vtk
 from slicer.ScriptedLoadableModule import ScriptedLoadableModuleLogic
 
-from . import dicom_ma, mird, ssde
+from . import dicom_ma, figure, mird, ssde
 
 LIMITATIONS = [
     "Single time point: no time-activity curve (instantaneous uptake, physical decay only).",
@@ -30,6 +30,19 @@ LIMITATIONS = [
     "Scatter from CT acquisitions that do not cover the uterus is not included.",
     "The uterus is used as a surrogate for the fetus (Russell et al. 1997; ICRP 84).",
     "SSDE uncertainty is about +-25 % (Hardy et al., Med Phys 2019).",
+]
+
+
+REFERENCES = [
+    "Russell JR, Stabin MG, Sparks RB, Watson E. Radiation absorbed dose to the embryo/fetus from "
+    "radiopharmaceuticals. Health Phys 1997;73:756-769.",
+    "ICRP Publication 84. Pregnancy and medical radiation. Ann ICRP 2000;30(1).",
+    "Bolch WE et al. MIRD Pamphlet No. 21. J Nucl Med 2009;50:477-484.",
+    "Chauvin M et al. OpenDose: open-access resource for nuclear medicine dosimetry. "
+    "J Nucl Med 2020;61:1514-1519.",
+    "ICRP Publications 107 (decay data), 110 (reference phantoms) and 128 (radiopharmaceuticals).",
+    "AAPM Report 204 (2011) and AAPM Report 220 (2014): size-specific dose estimates.",
+    "Hardy AJ et al. Med Phys 2019;46(6).",
 ]
 
 
@@ -63,7 +76,8 @@ class CtResult:
     conversion_factor: float
     phantom_cm: int
     series: list = field(default_factory=list)
-    central_rgb: object = None      # uint8 (rows, cols, 3): CT + body (cyan) + uterus (yellow)
+    central_rgb: object = None      # uint8 (rows, cols, 3): fused PET/CT with outlines
+    warnings: list = field(default_factory=list)
 
     @property
     def total_mgy(self):
@@ -152,7 +166,26 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
         data = dicom_ma.read_series_headers(files)
         return data if len(data["z"]) else None
 
-    def computeCt(self, ctVolumeNode, segmentationNode, targetSegmentId, series, phantomCm=32):
+    @staticmethod
+    def resampleOnSlice(movingNode, referenceNode, k):
+        """Values of `movingNode` (e.g. PET) at the voxel centres of slice k of `referenceNode`
+        (e.g. CT), linear interpolation; zero outside. Parent transforms are ignored."""
+        from scipy import ndimage
+        dims = referenceNode.GetImageData().GetDimensions()
+        m = vtk.vtkMatrix4x4()
+        referenceNode.GetIJKToRASMatrix(m)
+        p = vtk.vtkMatrix4x4()
+        movingNode.GetRASToIJKMatrix(p)
+        refToMoving = slicer.util.arrayFromVTKMatrix(p) @ slicer.util.arrayFromVTKMatrix(m)
+        jj, ii = np.mgrid[:dims[1], :dims[0]]
+        ijk = np.stack([ii.ravel(), jj.ravel(), np.full(ii.size, k), np.ones(ii.size)]).astype(float)
+        mi, mj, mk = (refToMoving @ ijk)[:3]
+        values = ndimage.map_coordinates(slicer.util.arrayFromVolume(movingNode).astype(float),
+                                         [mk, mj, mi], order=1, cval=0.0)
+        return values.reshape(dims[1], dims[0])
+
+    def computeCt(self, ctVolumeNode, segmentationNode, targetSegmentId, series, phantomCm=32,
+                  petVolumeNode=None):
         mask = self.segmentMaskOnVolume(segmentationNode, targetSegmentId, ctVolumeNode)
         slices = np.where(mask.any(axis=(1, 2)))[0]
         if slices.size == 0:
@@ -173,8 +206,22 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
         dwAll = [ssde.water_equivalent_diameter(hu[k], pix).dw_cm for k in slices]
         f = ssde.ssde_conversion_factor(central.dw_cm, phantomCm)
 
+        petSlice = None
+        if petVolumeNode is not None:
+            try:
+                petSlice = self.resampleOnSlice(petVolumeNode, ctVolumeNode, kc)
+            except Exception:
+                petSlice = None
+        rgb = figure.fused_slice_rgb(hu[kc], ssde.body_mask(hu[kc]), mask[kc], petSlice)
         result = CtResult(targetRange, float(sCoords[kc]), central, float(np.mean(dwAll)), f,
-                          phantomCm, central_rgb=self.sliceOverlay(hu[kc], mask[kc]))
+                          phantomCm, central_rgb=rgb)
+        # plausibility of the CT input (catches a PET or a wrong series chosen as CT)
+        if central.dw_cm > 60 or central.dw_cm < 10:
+            result.warnings.append(f"Implausible water-equivalent diameter ({central.dw_cm:.1f} cm): "
+                                   "check that the CT volume is a CT in HU.")
+        if not -300 < central.mean_hu < 150:
+            result.warnings.append(f"Implausible mean HU in the body ({central.mean_hu:.0f} HU): "
+                                   "check that the CT volume is a CT in HU.")
         for s in series:
             zr = (s.z_start, s.z_end)
             ov = ssde.overlap_mm(zr, targetRange)
@@ -193,18 +240,60 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
             result.series.append(r)
         return result
 
+    # --------------------------------------------------------- DICOM metadata
     @staticmethod
-    def sliceOverlay(huSlice, targetSlice, window=(-160.0, 240.0)):
-        """RGB picture of the central slice for the report: CT in soft-tissue window, outline of
-        the body mask used for Dw (cyan) and of the uterus (yellow)."""
-        from scipy import ndimage
-        lo, hi = window
-        gray = (np.clip((np.asarray(huSlice, float) - lo) / (hi - lo), 0, 1) * 255).astype(np.uint8)
-        rgb = np.repeat(gray[..., None], 3, axis=2)
-        for mask, color in ((ssde.body_mask(huSlice), (0, 220, 255)), (targetSlice, (255, 220, 0))):
-            edge = mask & ~ndimage.binary_erosion(mask, iterations=2)
-            rgb[edge] = color
-        return rgb
+    def dicomValue(volumeNode, tag):
+        """Header value (e.g. tag '0008,0060') of the first file a volume was loaded from."""
+        if volumeNode is None or slicer.dicomDatabase is None:
+            return None
+        uids = (volumeNode.GetAttribute("DICOM.instanceUIDs") or "").split()
+        if not uids:
+            return None
+        path = slicer.dicomDatabase.fileForInstance(uids[0])
+        if not path:
+            return None
+        value = slicer.dicomDatabase.fileValue(path, tag)
+        return value.strip() if value else None
+
+    def modality(self, volumeNode):
+        return self.dicomValue(volumeNode, "0008,0060")
+
+    def petUnits(self, volumeNode):
+        return self.dicomValue(volumeNode, "0054,1001")
+
+    def volumeLabel(self, volumeNode):
+        """'CT series 5, STANDARD' style label for reports (falls back to the node name)."""
+        mod = self.modality(volumeNode)
+        if not mod:
+            return volumeNode.GetName()
+        number = self.dicomValue(volumeNode, "0020,0011") or "?"
+        desc = self.dicomValue(volumeNode, "0008,103e") or ""
+        return f"{mod} series {number}" + (f", {desc}" if desc else "")
+
+    def checkInputs(self, petNode, ctNode):
+        """List of blocking problems with the PET/CT choice (empty when fine or not DICOM)."""
+        problems = []
+        petMod, ctMod = self.modality(petNode), self.modality(ctNode)
+        if petMod and petMod != "PT":
+            problems.append(f"The PET volume is a {petMod} series, not PT.")
+        units = self.petUnits(petNode)
+        if petMod == "PT" and units and units.upper() != "BQML":
+            problems.append(f"The PET volume is in {units}; the calculation needs BQML (Bq/mL).")
+        if ctMod and ctMod != "CT":
+            problems.append(f"The CT volume is a {ctMod} series, not CT.")
+        if petNode is ctNode:
+            problems.append("The same volume is selected as PET and CT.")
+        return problems
+
+    def findVolume(self, modality, units=None):
+        """First scalar volume loaded from DICOM with this modality (and PET units)."""
+        for node in slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode"):
+            if node.IsA("vtkMRMLLabelMapVolumeNode") or self.modality(node) != modality:
+                continue
+            if units and (self.petUnits(node) or "").upper() != units:
+                continue
+            return node
+        return None
 
     def seriesFromVolume(self, volumeNode):
         """Prefill a CtSeries (z range, CTDIvol if present) from a DICOM-loaded volume."""
@@ -334,71 +423,185 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
         q = qt.QImage(path)
         return None if q.isNull() else q
 
+    # report helpers -------------------------------------------------------
+    TEAL, TEAL_LIGHT, ZEBRA, MUTED = "#125e6e", "#e6f0f2", "#f5f8f9", "#5b6b70"
+
+    def _htmlTable(self, headers, rows, align, widths=None, total=False):
+        """Zebra table; `align` is a string of 'l'/'r'/'c' per column. Last row bold if total."""
+        amap = {"l": "left", "r": "right", "c": "center"}
+        ws = widths or [""] * len(headers)
+        head = "".join(f"<td align='{amap[a]}' bgcolor='{self.TEAL}' width='{w}'>"
+                       f"<font color='white'><b>{h}</b></font></td>"
+                       for h, a, w in zip(headers, align, ws))
+        body = []
+        for n, row in enumerate(rows):
+            bold = total and n == len(rows) - 1
+            bg = self.TEAL_LIGHT if bold else (self.ZEBRA if n % 2 else "#ffffff")
+            cells = "".join(f"<td align='{amap[a]}' bgcolor='{bg}'>{'<b>' if bold else ''}{v}"
+                            f"{'</b>' if bold else ''}</td>" for v, a in zip(row, align))
+            body.append(f"<tr>{cells}</tr>")
+        return (f"<table width='100%' cellspacing='0' cellpadding='4' class='data'>"
+                f"<tr>{head}</tr>{''.join(body)}</table>")
+
+    def _kvTable(self, pairs, labelWidth="42%"):
+        rows = "".join(f"<tr><td width='{labelWidth}' class='label'>{k}</td><td>{v}</td></tr>"
+                       for k, v in pairs)
+        return f"<table width='100%' cellspacing='0' cellpadding='2' class='kv'>{rows}</table>"
+
     def reportHtml(self, pet, ct, meta, withImage):
         total = pet.total_mgy + ct.total_mgy
-        frac = f"{100 * ct.total_mgy / total:.0f} %" if total else "-"
+        frac = f"{100 * ct.total_mgy / total:.0f} %" if total else "–"
         we = ct.water_eq_central
+        date = meta.get("Date", "")
 
-        def table(headers, rows):
-            head = "".join(f"<th>{h}</th>" for h in headers)
-            body = "".join("<tr>" + "".join(f"<td>{v}</td>" for v in r) + "</tr>" for r in rows)
-            return f"<table class='t' cellspacing='0' cellpadding='3'><tr>{head}</tr>{body}</table>"
+        # ---- PET table
+        petRows = []
+        selfNote = ""
+        for r in pet.sources:
+            name = r.source + (" *" if r.self_dose and r.s_used != r.s_table else "")
+            petRows.append([name, f"{r.volume_ml:.1f}", f"{r.concentration_bq_ml:,.0f}",
+                            f"{r.activity_mbq:.3f}", f"{r.cumulated_mbq_s:,.0f}",
+                            f"{r.s_used:.3e}", f"{r.dose_mgy:.4f}"])
+            if r.self_dose and r.s_used != r.s_table:
+                selfNote = (f"* Self-dose S corrected for mass: {r.s_table:.3e} × "
+                            f"{pet.phantom_target_mass_g:.2f} g (phantom) / "
+                            f"{pet.target_mass_g:.1f} g (patient) = {r.s_used:.3e} mGy/(MBq·s).")
+        petRows.append(["Total", "", "", "", "", "", f"{pet.total_mgy:.3f}"])
+        petTable = self._htmlTable(
+            ["Source organ", "Volume (mL)", "C (Bq/mL)", "A (MBq)", "Ã (MBq·s)",
+             "S (mGy/MBq·s)", "Dose (mGy)"], petRows, "lrrrrrr",
+            ["22%", "12%", "13%", "11%", "13%", "15%", "14%"], total=True)
 
-        metaRows = "".join(f"<tr><td><b>{k}</b></td><td>{v}</td></tr>" for k, v in meta.items())
-        missing = (f"<p class='warn'>Sources without S value (not included): "
-                   f"{', '.join(pet.missing_s)}</p>" if pet.missing_s else "")
-        image = ("<p><img src='slice.png' width='300'><br>"
-                 f"<i>Central uterus slice (S = {ct.central_s:.2f} mm): body outline used for "
-                 "D<sub>w</sub> in cyan, uterus in yellow.</i></p>" if withImage else "")
+        # ---- CT table
+        ctRows = []
+        for s in ct.series:
+            loc = s.local
+            ratio = (f"{loc.ma_mean_target:.0f} / {loc.ma_mean_series:.0f}"
+                     if loc and loc.modulation_corrected else "n/a")
+            ctRows.append([s.name, f"{max(s.z_range):.0f} to {min(s.z_range):.0f}",
+                           "yes" if s.covers else "no",
+                           f"{loc.ctdivol_series:.2f}" if loc else "–", ratio,
+                           f"{loc.ctdivol_local:.2f}" if loc else "–",
+                           f"{s.ssde_mgy:.2f}" if s.covers else "–"])
+        ctRows.append(["Total", "", "", "", "", "", f"{ct.total_mgy:.2f}"])
+        ctTable = self._htmlTable(
+            ["Acquisition", "Scan range S (mm)", "Covers uterus", "CTDIvol (mGy)",
+             "mA uterus / series", "Local CTDIvol (mGy)", "SSDE (mGy)"], ctRows, "lrcrrrr",
+            ["24%", "17%", "10%", "11%", "14%", "12%", "12%"], total=True)
+        noMa = any(s.covers and s.local and not s.local.modulation_corrected for s in ct.series)
+
+        # ---- blocks
+        study = self._kvTable([(k, v) for k, v in meta.items() if k != "Date"])
+        ctParams = self._kvTable([
+            ("Uterus extent (S)", f"{ct.target_range[1]:.1f} to {ct.target_range[0]:.1f} mm"),
+            ("Central slice", f"S = {ct.central_s:.1f} mm"),
+            ("Body area / mean HU", f"{we.area_cm2:.1f} cm² / {we.mean_hu:.1f} HU"),
+            ("D<sub>w</sub> central (mean)", f"{we.dw_cm:.2f} cm ({ct.dw_mean_cm:.2f} cm)"),
+            (f"f(D<sub>w</sub>), {ct.phantom_cm} cm phantom", f"{ct.conversion_factor:.3f}"),
+        ])
+        petParams = self._kvTable([
+            ("Target", f"{pet.target}, {pet.target_volume_ml:.1f} mL ({pet.target_mass_g:.1f} g)"),
+            ("Decay constant λ", f"{pet.decay_constant_per_s:.4e} s⁻¹"),
+        ])
+        image = ("<img src='slice.png' width='240'><br><span class='small'>S = "
+                 f"{ct.central_s:.1f} mm. PET (hot scale) fused on CT (W 400 / L 40 HU); "
+                 "<font color='#0096c8'><b>body outline</b></font> used for D<sub>w</sub>; "
+                 "<font color='#b8860b'><b>uterus</b></font>.</span>" if withImage else "")
+        warnings = list(ct.warnings)
+        if pet.missing_s:
+            warnings.append("Sources without S value, not included: " + ", ".join(pet.missing_s))
+        if noMa:
+            warnings.append("No per-slice tube current for at least one acquisition: its "
+                            "series CTDIvol was used without modulation correction.")
+        warnHtml = "".join(f"<p class='warn'>⚠ {w}</p>" for w in warnings)
+        verdict = ("below the ~100 mGy threshold for deterministic effects" if total < 100 else
+                   "<font color='#b00000'>at or above the ~100 mGy threshold for deterministic "
+                   "effects</font>")
         limits = "".join(f"<li>{x}</li>" for x in LIMITATIONS)
+        refs = "".join(f"<li>{r}</li>" for r in REFERENCES)
+
+        def h(text):
+            return (f"<p style='font-size:10.5pt; font-weight:bold; color:{self.TEAL}; "
+                    f"margin-top:12px; margin-bottom:4px;'>{text}</p>")
+
         return f"""
 <html><head><style>
- body {{ font-family: sans-serif; font-size: 9pt; }}
- h1 {{ font-size: 15pt; color: #125e6e; }} h2 {{ font-size: 11pt; color: #125e6e; }}
- .t {{ font-size: 7.5pt; }}
- .t th {{ background: #e3eef0; border: 1px solid #999; }} .t td {{ border: 1px solid #bbb; }}
- .box {{ background: #f3f8f9; border: 1px solid #125e6e; padding: 6px; font-size: 11pt; }}
- .warn {{ color: #b35900; }}
+ body  {{ font-family: 'DejaVu Sans', 'Helvetica', sans-serif; font-size: 8.5pt; color: #1d2a2e; }}
+ .data  {{ font-size: 7.8pt; }}
+ .kv    {{ font-size: 8pt; }}
+ .label {{ color: {self.MUTED}; }}
+ .small {{ font-size: 7.5pt; color: {self.MUTED}; }}
+ .warn  {{ font-size: 7.8pt; color: #a14a00; }}
 </style></head><body>
-<h1>Fetal dose estimate: PET/CT</h1>
-<table>{metaRows}</table>
-<p class='box'><b>Fetal dose (uterus as surrogate) = {total:.2f} mGy</b><br>
-PET (internal, MIRD) {pet.total_mgy:.2f} mGy + CT (external, SSDE) {ct.total_mgy:.2f} mGy;
-CT fraction {frac}.</p>
-<h2>PET component (MIRD)</h2>
-<p>Target {pet.target}: V = {pet.target_volume_ml:.1f} mL, mass {pet.target_mass_g:.1f} g;
-λ = {pet.decay_constant_per_s:.4e} s⁻¹. Ã = A/λ (instantaneous uptake, physical decay only);
-D = Σ Ã·S; self-dose S rescaled by phantom mass / patient mass.</p>
-{table(self.PET_HEADERS, self.petRows(pet))}
-{missing}
-<h2>CT component (SSDE)</h2>
-<p>Uterus z range {ct.target_range[0]:.2f} to {ct.target_range[1]:.2f} mm; central slice
-S = {ct.central_s:.2f} mm: body area {we.area_cm2:.1f} cm², mean {we.mean_hu:.1f} HU,
-D<sub>w</sub> = {we.dw_cm:.2f} cm (mean over uterus {ct.dw_mean_cm:.2f} cm),
-f({ct.phantom_cm} cm) = {ct.conversion_factor:.3f}. Local CTDIvol = CTDIvol × mean mA (uterus) /
-mean mA (series). SSDE = f × local CTDIvol (±25 %).</p>
-{table(self.CT_HEADERS, self.ctRows(ct))}
-{image}
-<h2>Limitations</h2><ul>{limits}</ul>
-<h2>References</h2>
-<p>Russell et al., Health Phys 1997;73:756. ICRP 84; ICRP 107; ICRP 110; ICRP 128.
-Bolch et al., MIRD Pamphlet 21, J Nucl Med 2009;50:477. Chauvin et al. (OpenDose),
-J Nucl Med 2020;61:1514. AAPM Reports 204 and 220. Hardy et al., Med Phys 2019;46(6).</p>
-<p><i>Generated by the 3D Slicer extension SlicerFetalDosimetry. For research and education;
+
+<table width='100%' cellspacing='0' cellpadding='0'><tr>
+ <td><span style='font-size:17pt; font-weight:bold; color:{self.TEAL};'>Fetal Dose Estimate</span><br>
+  <span class='small'>PET/CT in pregnancy · MIRD + SSDE · uterus as fetal surrogate</span></td>
+ <td align='right' class='small'>Report date<br><b>{date}</b></td>
+</tr></table>
+<hr>
+
+<table width='100%' cellspacing='3' cellpadding='7'><tr>
+ <td width='31%' bgcolor='{self.TEAL}'><font color='white'>
+  <span style='font-size:7pt;'>ESTIMATED FETAL DOSE</span><br>
+  <span style='font-size:17pt; font-weight:bold;'>{total:.2f}</span>
+  <span style='font-size:10pt;'> mGy</span></font></td>
+ <td width='23%' bgcolor='{self.TEAL_LIGHT}'><span style='font-size:7pt;'>PET · INTERNAL (MIRD)</span><br>
+  <span style='font-size:12pt; font-weight:bold; color:{self.TEAL};'>{pet.total_mgy:.2f} mGy</span></td>
+ <td width='23%' bgcolor='{self.TEAL_LIGHT}'><span style='font-size:7pt;'>CT · EXTERNAL (SSDE)</span><br>
+  <span style='font-size:12pt; font-weight:bold; color:{self.TEAL};'>{ct.total_mgy:.2f} mGy</span></td>
+ <td width='23%' bgcolor='{self.TEAL_LIGHT}'><span style='font-size:7pt;'>CT SHARE</span><br>
+  <span style='font-size:12pt; font-weight:bold; color:{self.TEAL};'>{frac}</span></td>
+</tr></table>
+<p class='small'>The estimate is {verdict}.</p>
+{warnHtml}
+
+<table width='100%' cellspacing='0' cellpadding='0'><tr>
+ <td width='52%'>{h("Study")}{study}</td>
+ <td width='4%'></td>
+ <td width='44%'>{h("Internal dose parameters")}{petParams}</td>
+</tr></table>
+
+{h("1 · Internal dose from PET (MIRD)")}
+{petTable}
+<p class='small'>A = C·V; Ã = A/λ (instantaneous uptake, physical decay only); D = Σ Ã·S(uterus ← source).
+{selfNote}</p>
+
+{h("2 · External dose from CT (SSDE)")}
+{ctTable}
+<p class='small'>Local CTDIvol = CTDIvol × mean mA over the uterus slices / mean mA over the
+acquisition (DICOM 0018,1151). SSDE = f(D<sub>w</sub>) × local CTDIvol (AAPM Reports 204 and 220),
+uncertainty about ±25 %. Acquisitions that do not cover the uterus are not summed.</p>
+<p style='page-break-before: always; font-size:10.5pt; font-weight:bold; color:{self.TEAL};
+ margin-bottom:6px;'>3 · Central uterus slice and size correction</p>
+<table width='100%' cellspacing='0' cellpadding='0'><tr>
+ <td width='50%' valign='top'>{image}</td>
+ <td width='4%'></td>
+ <td width='46%' valign='top'>{ctParams}<p class='small'>D<sub>w</sub> (AAPM 220): body = HU &gt; −500,
+ largest connected component (table removed), holes filled; A<sub>w</sub> = Σ(HU/1000 + 1)·pixel
+ area; D<sub>w</sub> = 2√(A<sub>w</sub>/π). f(D<sub>w</sub>) from the AAPM 204 exponential fit.</p></td>
+</tr></table>
+
+{h("Limitations")}<ul class='small'>{limits}</ul>
+{h("References")}<ol class='small'>{refs}</ol>
+<hr>
+<p class='small'><i>Generated with SlicerFetalDosimetry (3D Slicer). For research and education;
 not a medical device. Results must be reviewed by a qualified medical physicist.</i></p>
 </body></html>"""
 
     def exportPdf(self, path, pet, ct, meta, withImage=True):
-        """Write a one-document PDF report (Qt text document printed to PDF)."""
+        """Write the PDF report (Qt rich-text document printed to an A4 PDF)."""
         import qt
         image = self.rgbToQImage(ct.central_rgb) if withImage else None
-        doc = qt.QTextDocument()
-        if image is not None:
-            doc.addResource(qt.QTextDocument.ImageResource, qt.QUrl("slice.png"), image)
-        doc.setHtml(self.reportHtml(pet, ct, meta, image is not None))
         printer = qt.QPrinter(qt.QPrinter.HighResolution)
         printer.setOutputFormat(qt.QPrinter.PdfFormat)
         printer.setPageSize(qt.QPageSize(qt.QPageSize.A4))
-        printer.setPageMargins(qt.QMarginsF(15, 15, 15, 15), qt.QPageLayout.Millimeter)
+        printer.setPageMargins(qt.QMarginsF(16, 14, 16, 14), qt.QPageLayout.Millimeter)
         printer.setOutputFileName(path)
+        printer.setDocName("Fetal dose estimate")
+        doc = qt.QTextDocument()
+        doc.setDocumentMargin(0)
+        if image is not None:
+            doc.addResource(qt.QTextDocument.ImageResource, qt.QUrl("slice.png"), image)
+        doc.setHtml(self.reportHtml(pet, ct, meta, image is not None))
         doc.print_(printer)
