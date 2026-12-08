@@ -31,7 +31,7 @@ from slicer.util import VTKObservationMixin
 import FetalDosimetryLib
 from FetalDosimetryLib import dicom_ma, figure, logic as logic_module, mird, ssde
 
-NO_S = "(no S value)"
+DEFAULT_UPTAKE_MIN = 60.0
 COL_NAME, COL_CTDI, COL_ZSTART, COL_ZEND, COL_MA = range(5)
 SRC_SEGMENT, SRC_ENTRY, SRC_MASS = range(3)
 WARN_STYLE = "color: #b35900;"
@@ -103,6 +103,8 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.sPathInUse = None
         self.lastPet = None
         self.lastCt = None
+        self.petTiming = None
+        self.manualSources = {}        # segment ID -> S entry, added with 'Add segment'
         self._autoCtNode = None        # CT volume that filled the first acquisition row
 
     # ------------------------------------------------------------------ setup
@@ -140,6 +142,23 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.sTableLabel = qt.QLabel()
         self.sTableLabel.wordWrap = True
         form.addRow("S values:", self.sTableLabel)
+        uptakeRow = qt.QHBoxLayout()
+        self.uptakeCheck = qt.QCheckBox("Back-correct to injection")
+        self.uptakeCheck.checked = True
+        self.uptakeCheck.setToolTip(
+            "PET values refer to the scan start. With instantaneous uptake at injection, the "
+            "activity at injection is A0 = A·exp(λΔt) and Ã = A0/λ. Unchecked: Ã = A/λ.")
+        self.uptakeSpin = qt.QDoubleSpinBox()
+        self.uptakeSpin.setRange(0.0, 100000.0)
+        self.uptakeSpin.setDecimals(1)
+        self.uptakeSpin.setSuffix(" min")
+        self.uptakeSpin.value = DEFAULT_UPTAKE_MIN
+        uptakeRow.addWidget(self.uptakeSpin)
+        uptakeRow.addWidget(self.uptakeCheck)
+        form.addRow("Uptake time Δt:", uptakeRow)
+        self.uptakeLabel = qt.QLabel()
+        self.uptakeLabel.wordWrap = True
+        form.addRow("", self.uptakeLabel)
 
         # ---------------- 3. target and sources
         box = _section(self.layout, "3. Target and source organs")
@@ -158,10 +177,22 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             ["Include segment", "S table entry", "Phantom mass (g)"])
         self.sourceTable.horizontalHeader().setSectionResizeMode(SRC_ENTRY, qt.QHeaderView.Stretch)
         self.sourceTable.verticalHeader().visible = False
-        self.sourceTable.setMinimumHeight(170)
+        self.sourceTable.setVerticalScrollBarPolicy(qt.Qt.ScrollBarAlwaysOff)
         vl.addWidget(self.sourceTable)
-        vl.addWidget(_hint("Segments with an S value are included by default; uncheck to exclude. "
-                           "Several segments may share an entry (e.g. both kidneys)."))
+        addRow = qt.QHBoxLayout()
+        addRow.addWidget(qt.QLabel("Add segment:"))
+        self.otherSegCombo = qt.QComboBox()
+        self.otherSegCombo.setToolTip("Segments whose name is not in the S table.")
+        addRow.addWidget(self.otherSegCombo, 1)
+        addRow.addWidget(qt.QLabel("as"))
+        self.addEntryCombo = qt.QComboBox()
+        addRow.addWidget(self.addEntryCombo, 1)
+        self.addSourceButton = qt.QPushButton("Add")
+        addRow.addWidget(self.addSourceButton)
+        vl.addLayout(addRow)
+        vl.addWidget(_hint("Segments named like an S table entry are listed and included; uncheck "
+                           "to exclude. Segments with other names (e.g. gallbladder) are left out "
+                           "unless added above. Several segments may share an entry (both kidneys)."))
 
         # ---------------- 4. CT acquisitions
         box = _section(self.layout, "4. CT acquisitions (Dose Report)")
@@ -198,13 +229,18 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.phantomCombo = qt.QComboBox()
         self.phantomCombo.addItems(["32 cm (body)", "16 cm (head)"])
         form.addRow("CTDIvol reference phantom:", self.phantomCombo)
+        self.loadPhantomButton = qt.QPushButton("Load test phantom")
+        self.loadPhantomButton.setToolTip("Synthetic PET/CT/segmentation from Resources/TestData, "
+                                          "to try the module without patient data.")
+        form.addRow(self.loadPhantomButton)
 
         # ---------------- compute and results
         self.computeButton = qt.QPushButton("Compute fetal dose")
         self.computeButton.setStyleSheet("font-weight: bold; padding: 6px;")
         self.layout.addWidget(self.computeButton)
 
-        box = _section(self.layout, "Results")
+        box = _section(self.layout, "Results", collapsed=True)
+        self.resultsBox = box
         rl = qt.QVBoxLayout(box)
         self.summaryLabel = qt.QLabel("")
         self.summaryLabel.wordWrap = True
@@ -242,6 +278,11 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.targetCombo.connect("currentIndexChanged(int)", lambda i: self.updateTargetInfo())
         self.seriesTable.connect("itemChanged(QTableWidgetItem*)", self._onSeriesItemChanged)
         self.addSeriesButton.connect("clicked()", lambda: self.addSeriesRow())
+        self.addSourceButton.connect("clicked()", self.onAddSource)
+        self.petSelector.connect("currentNodeChanged(vtkMRMLNode*)", lambda n: self.updateUptake())
+        self.uptakeCheck.connect("toggled(bool)", lambda b: self.updateUptakeLabel())
+        self.uptakeSpin.connect("valueChanged(double)", lambda v: self.updateUptakeLabel())
+        self.loadPhantomButton.connect("clicked()", self.onLoadTestPhantom)
         self.removeSeriesButton.connect("clicked()", self.onRemoveSeries)
         self.computeButton.connect("clicked()", self.onCompute)
         self.exportCsvButton.connect("clicked()", self.onExportCsv)
@@ -249,6 +290,7 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
         self.onRadionuclideChanged(self.nuclideCombo.currentText)
         self.autoSelectVolumes()
+        self.updateUptake()
         self.onSegmentationChanged(self.segSelector.currentNode())
         self.onCtChanged(self.ctSelector.currentNode())
 
@@ -344,6 +386,8 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         return None
 
     def refreshSegments(self):
+        """Source table = segments with an S table entry (by name, or added by the user).
+        Segments without one (gallbladder, helper segments...) go to the 'Add segment' list."""
         if not hasattr(self, "sourceTable"):
             return
         node = self.segSelector.currentNode()
@@ -356,19 +400,27 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.targetCombo.blockSignals(True)
         self.targetCombo.clear()
         self.sourceTable.setRowCount(0)
+        self.otherSegCombo.clear()
         if node is None:
             self.targetCombo.blockSignals(False)
+            self._fitSourceTable()
             self.updateTargetInfo()
             return
-        choices = sorted(self.sFactors) + [NO_S]
-        for r, (segId, name) in enumerate(self.logic.segmentNames(node)):
+        choices = sorted(self.sFactors)
+        self.addEntryCombo.clear()
+        self.addEntryCombo.addItems(choices)
+        for n, (segId, name) in enumerate(self.logic.segmentNames(node)):
             self.targetCombo.addItem(name, segId)
             if "uter" in name.lower() and previousTarget is None:
-                self.targetCombo.setCurrentIndex(r)
-            match = self._match(mird.normalize_name(name))
-            checked, entry = match is not None, match or NO_S
-            if segId in previous and previous[segId][1] != NO_S and previous[segId][1] in choices:
+                self.targetCombo.setCurrentIndex(n)
+            entry = self.manualSources.get(segId) or self._match(mird.normalize_name(name))
+            checked = True
+            if segId in previous and previous[segId][1] in choices:
                 checked, entry = previous[segId]       # keep what the user chose
+            if entry not in choices:
+                self.otherSegCombo.addItem(name, segId)
+                continue
+            r = self.sourceTable.rowCount
             self.sourceTable.insertRow(r)
             item = qt.QTableWidgetItem(name)
             item.setData(qt.Qt.UserRole, segId)
@@ -379,7 +431,7 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             combo.addItems(choices)
             combo.setCurrentText(entry)
             combo.connect("currentTextChanged(QString)",
-                          lambda text, it=item, c=combo: self.onEntryChanged(it, c, text))
+                          lambda text, c=combo: self.onEntryChanged(c, text))
             self.sourceTable.setCellWidget(r, SRC_ENTRY, combo)
             massItem = qt.QTableWidgetItem(self._massText(entry))
             massItem.setFlags(qt.Qt.ItemIsEnabled)
@@ -390,14 +442,31 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 self.targetCombo.setCurrentIndex(idx)
         self.targetCombo.blockSignals(False)
         self.sourceTable.resizeColumnToContents(SRC_SEGMENT)
+        self.addSourceButton.enabled = self.otherSegCombo.count > 0 and bool(choices)
+        self._fitSourceTable()
         self.updateTargetInfo()
+
+    def _fitSourceTable(self):
+        """Grow the table to show every row (no scrolling inside the panel)."""
+        t = self.sourceTable
+        h = t.horizontalHeader().height + 2 * t.frameWidth
+        for r in range(t.rowCount):
+            h += t.rowHeight(r)
+        t.setFixedHeight(max(h, 60))
+
+    def onAddSource(self):
+        """Include a segment whose name is not in the S table, mapped to a chosen entry."""
+        segId = self.otherSegCombo.currentData
+        if segId is None:
+            return
+        self.manualSources[segId] = self.addEntryCombo.currentText
+        self.refreshSegments()
 
     def _massText(self, entry):
         mass = self.phantomMasses.get(mird.normalize_name(entry))
         return f"{mass[0]:g}" if mass else "-"
 
-    def onEntryChanged(self, item, combo, text):
-        item.setCheckState(qt.Qt.Unchecked if text == NO_S else qt.Qt.Checked)
+    def onEntryChanged(self, combo, text):
         for r in range(self.sourceTable.rowCount):
             if self.sourceTable.cellWidget(r, SRC_ENTRY) is combo:
                 self.sourceTable.item(r, SRC_MASS).setText(self._massText(text))
@@ -408,8 +477,7 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         segId = self.targetCombo.currentData
         for r in range(self.sourceTable.rowCount):
             if self.sourceTable.item(r, SRC_SEGMENT).data(qt.Qt.UserRole) == segId:
-                entry = self.sourceTable.cellWidget(r, SRC_ENTRY).currentText
-                return None if entry == NO_S else entry
+                return self.sourceTable.cellWidget(r, SRC_ENTRY).currentText
         return None
 
     def updateTargetInfo(self):
@@ -432,8 +500,60 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             segId = item.data(qt.Qt.UserRole)
             entry = self.sourceTable.cellWidget(r, SRC_ENTRY).currentText
             if item.checkState() == qt.Qt.Checked or segId == targetId:
-                out[segId] = item.text() if entry == NO_S else entry
+                out[segId] = entry
         return out
+
+    # ------------------------------------------------------------ uptake time
+    def updateUptake(self):
+        """Fill Δt from the PET DICOM header (injection time -> series time)."""
+        if not hasattr(self, "uptakeSpin"):
+            return
+        self.petTiming = self.logic.petTiming(self.petSelector.currentNode())
+        t = self.petTiming
+        found = t is not None and t.get("uptake_min") is not None
+        self.uptakeSpin.value = t["uptake_min"] if found else DEFAULT_UPTAKE_MIN
+        self.updateUptakeLabel()
+
+    def uptakeTimeMin(self):
+        return self.uptakeSpin.value if self.uptakeCheck.checked else 0.0
+
+    def updateUptakeLabel(self):
+        t = self.petTiming
+        parts = []
+        if t and t.get("injection_time"):
+            parts.append(f"DICOM: injection {t['injection_time']}, scan {t['reference_time']}, "
+                         f"decay correction {t['decay_correction'] or '?'}")
+            if t.get("injected_mbq"):
+                parts.append(f"injected {t['injected_mbq']:.0f} MBq")
+            if t["decay_correction"] == "ADMIN":
+                parts.append("values already refer to injection: Δt = 0")
+        else:
+            parts.append(f"No injection time in the PET header: default {DEFAULT_UPTAKE_MIN:g} min, "
+                         "edit if needed")
+        if self.uptakeCheck.checked:
+            factor = mird.uptake_correction_factor(self.uptakeSpin.value, self.halfLifeMin())
+            parts.append(f"factor e^(λΔt) = {factor:.3f}")
+        else:
+            parts.append("not applied (Ã = A/λ from the scan time)")
+        self.uptakeSpin.enabled = self.uptakeCheck.checked
+        self.uptakeLabel.text = "; ".join(parts) + "."
+
+    # ------------------------------------------------------------ test phantom
+    def onLoadTestPhantom(self):
+        with slicer.util.tryWithErrorDisplay("Could not load the test phantom.", waitCursor=True):
+            pet, ct, seg = self.logic.loadTestPhantom()
+            self.petSelector.setCurrentNode(pet)
+            self.ctSelector.setCurrentNode(ct)
+            self.segSelector.setCurrentNode(seg)
+            slicer.util.setSliceViewerLayers(background=ct, foreground=pet, foregroundOpacity=0.4)
+            slicer.util.resetSliceViews()
+            qt.QTimer.singleShot(50, self._fillPhantomCtdi)
+
+    def _fillPhantomCtdi(self):
+        self.fillFirstAcquisition()
+        if self.seriesTable.rowCount:
+            self.seriesTable.item(0, COL_NAME).setText("Test phantom CT")
+            self.seriesTable.item(0, COL_CTDI).setText("5")
 
     # ----------------------------------------------------------- CT series
     def onCtChanged(self, node):
@@ -564,7 +684,7 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self.lastPet = self.logic.computePet(
                 seg, pet, self.sourceMap(), self.sFactors, targetEntry, self.halfLifeMin(),
                 phantomMass[0] if phantomMass else 1.0, mird.SOFT_TISSUE_DENSITY_G_ML,
-                self.correctSelf.checked)
+                self.correctSelf.checked, self.uptakeTimeMin())
             phantomCm = 32 if self.phantomCombo.currentIndex == 0 else 16
             self.lastCt = self.logic.computeCt(ct, seg, targetSegId, series, phantomCm, pet)
             zero = [s.name for s in self.lastCt.series if s.covers and s.local.ctdivol_series <= 0]
@@ -573,6 +693,7 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self.ctView.setMRMLTableNode(ctTable)
             self.showSummary(zero)
             self.exportCsvButton.enabled = self.exportPdfButton.enabled = True
+            self.resultsBox.collapsed = False
 
     def showSummary(self, zeroCtdi=()):
         p, c = self.lastPet, self.lastCt
@@ -582,9 +703,11 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         text = (f"<b>Fetal dose (uterus) = {total:.2f} mGy</b> "
                 f"(PET {p.total_mgy:.2f} mGy + CT {c.total_mgy:.2f} mGy; CT = {frac})<br>"
                 f"Target volume {p.target_volume_ml:.1f} mL (mass {p.target_mass_g:.1f} g); "
+                f"uptake Δt {p.uptake_time_min:.1f} min (×{p.uptake_factor:.3f}); "
                 f"z range {c.target_range[0]:.2f} to {c.target_range[1]:.2f} mm; "
                 f"central slice S = {c.central_s:.2f} mm.<br>"
                 f"Central slice: body area {we.area_cm2:.1f} cm², mean {we.mean_hu:.1f} HU, "
+                f"A<sub>w</sub> = {we.aw_cm2:.1f} cm², "
                 f"Dw = {we.dw_cm:.2f} cm (mean over uterus {c.dw_mean_cm:.2f} cm), "
                 f"f({c.phantom_cm} cm) = {c.conversion_factor:.3f}.")
         warn = list(c.warnings)
@@ -614,6 +737,9 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             "Phantom uterus mass": (f"{mass[0]:g} g" if mass else "–") +
                                    (" (self-dose corrected)" if self.correctSelf.checked else ""),
             "CTDI phantom": self.phantomCombo.currentText,
+            "_timing": (f"injection {self.petTiming['injection_time']} → scan "
+                        f"{self.petTiming['reference_time']}" if self.petTiming and
+                        self.petTiming.get("injection_time") else ""),
         }
 
     def onExportCsv(self):

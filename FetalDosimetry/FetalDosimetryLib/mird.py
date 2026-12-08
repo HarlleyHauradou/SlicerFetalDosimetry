@@ -4,7 +4,8 @@ Internal (PET) component of the fetal dose: MIRD formalism.
     D(target) = sum_h  Ã_h * S(target <- h)
 
     A_h  [MBq]      = C_h [Bq/mL] * V_h [mL] / 1e6        (activity in source organ h)
-    Ã_h  [MBq s]    = A_h / lambda                          (cumulated activity)
+    A0_h [MBq]      = A_h * exp(lambda * dt)               (back to injection, dt = uptake time)
+    Ã_h  [MBq s]    = A0_h / lambda                         (cumulated activity)
     lambda [1/s]    = ln 2 / T_1/2[s]                      (physical decay only)
     S    [mGy/(MBq s)] from OpenDose, ICRP 110 adult female phantom
 
@@ -48,6 +49,19 @@ def organ_activity_mbq(concentration_bq_ml, volume_ml):
     well: the volume already contains the voxel count times the voxel volume.
     """
     return concentration_bq_ml * volume_ml / 1.0e6
+
+
+def uptake_correction_factor(uptake_time_min, half_life_min=F18_HALF_LIFE_MIN):
+    """Back-correction of the image activity to the injection time: exp(lambda * dt).
+
+    PET values are decay-corrected to the scan start (DICOM Decay Correction = START). With
+    instantaneous uptake at injection and physical decay only, the activity at injection is
+    A0 = A_image * exp(lambda * dt), dt = scan start - injection, and Ã = A0 / lambda.
+    Ignoring dt integrates only from the scan onwards and underestimates Ã.
+    """
+    if uptake_time_min < 0:
+        raise ValueError("Uptake time must be >= 0")
+    return math.exp(math.log(2.0) * uptake_time_min / half_life_min)
 
 
 def cumulated_activity_mbq_s(activity_mbq, lam_per_s):
@@ -140,12 +154,13 @@ class SourceResult:
     source: str
     volume_ml: float
     concentration_bq_ml: float
-    activity_mbq: float
+    activity_mbq: float       # at the image reference time (scan start)
     cumulated_mbq_s: float
     s_table: float            # S as read from the table
     s_used: float             # S actually used (mass-corrected for the self-dose)
     dose_mgy: float
     self_dose: bool = False
+    activity_injection_mbq: float = 0.0   # back-corrected to injection (= activity if dt = 0)
 
 
 @dataclass
@@ -155,6 +170,8 @@ class MirdResult:
     target_mass_g: float
     decay_constant_per_s: float
     phantom_target_mass_g: float = ICRP110_FEMALE_UTERUS_MASS_G
+    uptake_time_min: float = 0.0
+    uptake_factor: float = 1.0
     sources: list = field(default_factory=list)
     missing_s: list = field(default_factory=list)   # sources found in the image without S value
 
@@ -165,11 +182,13 @@ class MirdResult:
 
 def target_dose(stats, s_factors, target="uterus", half_life_min=F18_HALF_LIFE_MIN,
                 phantom_target_mass_g=ICRP110_FEMALE_UTERUS_MASS_G,
-                density_g_ml=SOFT_TISSUE_DENSITY_G_ML, correct_self_dose=True):
+                density_g_ml=SOFT_TISSUE_DENSITY_G_ML, correct_self_dose=True,
+                uptake_time_min=0.0):
     """Absorbed dose to `target` from every source in `stats`.
 
-    stats     : list of SourceStats (one per source organ, names matching the S table)
-    s_factors : {source name: S(target <- source)} in mGy/(MBq*s)
+    stats           : list of SourceStats (one per source organ, names matching the S table)
+    s_factors       : {source name: S(target <- source)} in mGy/(MBq*s)
+    uptake_time_min : injection -> image reference time; 0 = no back-correction
     """
     target_key = normalize_name(target)
     stats = merge_sources(stats)
@@ -183,7 +202,9 @@ def target_dose(stats, s_factors, target="uterus", half_life_min=F18_HALF_LIFE_M
 
     result = MirdResult(target=target_key, target_volume_ml=target_volume,
                         target_mass_g=target_volume * density_g_ml, decay_constant_per_s=lam,
-                        phantom_target_mass_g=phantom_target_mass_g)
+                        phantom_target_mass_g=phantom_target_mass_g,
+                        uptake_time_min=uptake_time_min,
+                        uptake_factor=uptake_correction_factor(uptake_time_min, half_life_min))
     for s in stats:
         if s.name not in s_factors:
             result.missing_s.append(s.name)
@@ -193,10 +214,11 @@ def target_dose(stats, s_factors, target="uterus", half_life_min=F18_HALF_LIFE_M
         s_used = (mass_corrected_self_s(s_tab, phantom_target_mass_g, target_volume, density_g_ml)
                   if (is_self and correct_self_dose) else s_tab)
         act = s.activity_mbq
-        cum = cumulated_activity_mbq_s(act, lam)
+        act0 = act * result.uptake_factor
+        cum = cumulated_activity_mbq_s(act0, lam)
         result.sources.append(SourceResult(
             source=s.name, volume_ml=s.volume_ml, concentration_bq_ml=s.concentration_bq_ml,
             activity_mbq=act, cumulated_mbq_s=cum, s_table=s_tab, s_used=s_used,
-            dose_mgy=cum * s_used, self_dose=is_self))
+            dose_mgy=cum * s_used, self_dose=is_self, activity_injection_mbq=act0))
     result.sources.sort(key=lambda r: r.dose_mgy, reverse=True)
     return result

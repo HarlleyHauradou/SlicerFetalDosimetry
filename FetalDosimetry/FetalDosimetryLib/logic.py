@@ -122,12 +122,27 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
     def computePet(self, segmentationNode, petVolumeNode, sourceMap, sFactors, target="uterus",
                    halfLifeMin=mird.F18_HALF_LIFE_MIN,
                    phantomMassG=mird.ICRP110_FEMALE_UTERUS_MASS_G,
-                   densityGmL=mird.SOFT_TISSUE_DENSITY_G_ML, correctSelfDose=True):
-        """sourceMap: {segmentId: source name in the S table}; unmapped segments are skipped."""
+                   densityGmL=mird.SOFT_TISSUE_DENSITY_G_ML, correctSelfDose=True,
+                   uptakeTimeMin=0.0):
+        """sourceMap: {segmentId: source name in the S table}; unmapped segments are skipped.
+        uptakeTimeMin: injection -> PET reference time, for the back-correction (0 = none)."""
         stats = self.segmentStatistics(segmentationNode, petVolumeNode, list(sourceMap))
         sources = [mird.SourceStats(sourceMap[segId], v, c) for segId, (v, c) in stats.items()]
         return mird.target_dose(sources, sFactors, target, halfLifeMin, phantomMassG,
-                                densityGmL, correctSelfDose)
+                                densityGmL, correctSelfDose, uptakeTimeMin)
+
+    def petTiming(self, petVolumeNode):
+        """Injection/scan times of a DICOM-loaded PET (dict from dicom_ma.read_pet_timing)."""
+        if petVolumeNode is None or slicer.dicomDatabase is None:
+            return None
+        uids = (petVolumeNode.GetAttribute("DICOM.instanceUIDs") or "").split()
+        path = slicer.dicomDatabase.fileForInstance(uids[0]) if uids else None
+        if not path:
+            return None
+        try:
+            return dicom_ma.read_pet_timing(path)
+        except Exception:
+            return None
 
     # ------------------------------------------------- (3)-(6) CT and SSDE
     def segmentMaskOnVolume(self, segmentationNode, segmentId, referenceVolumeNode):
@@ -240,6 +255,23 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
             result.series.append(r)
         return result
 
+    # ------------------------------------------------------------ test phantom
+    TEST_DATA_FILES = ("FetalPhantom_PET.nrrd", "FetalPhantom_CT.nrrd", "FetalPhantom.seg.nrrd")
+
+    @staticmethod
+    def testDataDir():
+        return os.path.join(mird.DATA_DIR, os.pardir, "TestData")
+
+    def loadTestPhantom(self):
+        """Load the synthetic PET (Bq/mL), CT (HU) and segmentation shipped in Resources/TestData:
+        elliptical body with fat layer and table, uterus, urinary bladder and gallbladder."""
+        folder = os.path.normpath(self.testDataDir())
+        pet, ct, seg = (os.path.join(folder, f) for f in self.TEST_DATA_FILES)
+        petNode = slicer.util.loadVolume(pet, {"name": "TestPhantom PET (Bq/mL)"})
+        ctNode = slicer.util.loadVolume(ct, {"name": "TestPhantom CT (HU)"})
+        segNode = slicer.util.loadSegmentation(seg, {"name": "TestPhantom segmentation"})
+        return petNode, ctNode, segNode
+
     # --------------------------------------------------------- DICOM metadata
     @staticmethod
     def dicomValue(volumeNode, tag):
@@ -300,7 +332,7 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
         curve = self.readTubeCurrent(volumeNode)
         if curve is not None:
             z = curve["z"]
-            return CtSeries(curve["series_description"] or volumeNode.GetName(),
+            return CtSeries(self.volumeLabel(volumeNode),
                             curve["ctdivol"] or 0.0, float(z.max()), float(z.min()), volumeNode)
         s = self.sliceSCoordinates(volumeNode)
         return CtSeries(volumeNode.GetName(), 0.0, float(s.max()), float(s.min()), volumeNode)
@@ -329,12 +361,14 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
     def petRows(pet):
         rows = [[r.source + (" (self)" if r.self_dose else ""), f"{r.volume_ml:.3f}",
                  f"{r.concentration_bq_ml:.2f}", f"{r.activity_mbq:.4f}",
+                 f"{r.activity_injection_mbq:.4f}",
                  f"{r.cumulated_mbq_s:.0f}", f"{r.s_table:.4e}", f"{r.s_used:.4e}",
                  f"{r.dose_mgy:.4f}"] for r in pet.sources]
-        rows.append(["Total PET", "", "", "", "", "", "", f"{pet.total_mgy:.3f}"])
+        rows.append(["Total PET", "", "", "", "", "", "", "", f"{pet.total_mgy:.3f}"])
         return rows
 
-    PET_HEADERS = ["Source", "V (mL)", "C (Bq/mL)", "A (MBq)", "Ã (MBq·s)",
+    PET_HEADERS = ["Source", "V (mL)", "C (Bq/mL)", "A scan (MBq)", "A0 injection (MBq)",
+                   "Ã (MBq·s)",
                    "S table (mGy/MBq·s)", "S used (mGy/MBq·s)", "D uterus (mGy)"]
     CT_HEADERS = ["Acquisition", "z start / end (mm)", "Overlap (mm)", "CTDIvol (mGy)",
                   "mA series", "mA uterus", "CTDI local (mGy)", "Dw (cm)", "f", "SSDE (mGy)", "Note"]
@@ -382,7 +416,9 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
             w.writerow(["PET component (MIRD)"])
             w.writerow(["Target", pet.target, "V (mL)", f"{pet.target_volume_ml:.3f}",
                         "mass (g)", f"{pet.target_mass_g:.2f}",
-                        "lambda (1/s)", f"{pet.decay_constant_per_s:.6e}"])
+                        "lambda (1/s)", f"{pet.decay_constant_per_s:.6e}",
+                        "uptake time (min)", f"{pet.uptake_time_min:.2f}",
+                        "back-correction factor", f"{pet.uptake_factor:.4f}"])
             w.writerow(self.PET_HEADERS)
             w.writerows(self.petRows(pet))
             if pet.missing_s:
@@ -393,6 +429,7 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
             w.writerow(["Uterus z range (mm)", f"{ct.target_range[0]:.2f}", f"{ct.target_range[1]:.2f}",
                         "central slice S (mm)", f"{ct.central_s:.2f}"])
             w.writerow(["Body area (cm2)", f"{we.area_cm2:.1f}", "mean HU", f"{we.mean_hu:.1f}",
+                        "Aw (cm2)", f"{we.aw_cm2:.1f}",
                         "Dw central (cm)", f"{we.dw_cm:.2f}", "Dw mean over uterus (cm)",
                         f"{ct.dw_mean_cm:.2f}", "CTDI phantom (cm)", ct.phantom_cm])
             w.writerow(self.CT_HEADERS)
@@ -460,17 +497,18 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
         for r in pet.sources:
             name = r.source + (" *" if r.self_dose and r.s_used != r.s_table else "")
             petRows.append([name, f"{r.volume_ml:.1f}", f"{r.concentration_bq_ml:,.0f}",
-                            f"{r.activity_mbq:.3f}", f"{r.cumulated_mbq_s:,.0f}",
+                            f"{r.activity_mbq:.3f}", f"{r.activity_injection_mbq:.3f}",
+                            f"{r.cumulated_mbq_s:,.0f}",
                             f"{r.s_used:.3e}", f"{r.dose_mgy:.4f}"])
             if r.self_dose and r.s_used != r.s_table:
                 selfNote = (f"* Self-dose S corrected for mass: {r.s_table:.3e} × "
                             f"{pet.phantom_target_mass_g:.2f} g (phantom) / "
                             f"{pet.target_mass_g:.1f} g (patient) = {r.s_used:.3e} mGy/(MBq·s).")
-        petRows.append(["Total", "", "", "", "", "", f"{pet.total_mgy:.3f}"])
+        petRows.append(["Total", "", "", "", "", "", "", f"{pet.total_mgy:.3f}"])
         petTable = self._htmlTable(
-            ["Source organ", "Volume (mL)", "C (Bq/mL)", "A (MBq)", "Ã (MBq·s)",
-             "S (mGy/MBq·s)", "Dose (mGy)"], petRows, "lrrrrrr",
-            ["22%", "12%", "13%", "11%", "13%", "15%", "14%"], total=True)
+            ["Source organ", "Volume (mL)", "C (Bq/mL)", "A scan (MBq)", "A₀ inj. (MBq)",
+             "Ã (MBq·s)", "S (mGy/MBq·s)", "Dose (mGy)"], petRows, "lrrrrrrr",
+            ["19%", "10%", "11%", "10%", "11%", "12%", "14%", "13%"], total=True)
 
         # ---- CT table
         ctRows = []
@@ -491,22 +529,28 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
         noMa = any(s.covers and s.local and not s.local.modulation_corrected for s in ct.series)
 
         # ---- blocks
-        study = self._kvTable([(k, v) for k, v in meta.items() if k != "Date"])
+        study = self._kvTable([(k, v) for k, v in meta.items()
+                               if k != "Date" and not k.startswith("_")])
         ctParams = self._kvTable([
             ("Uterus extent (S)", f"{ct.target_range[1]:.1f} to {ct.target_range[0]:.1f} mm"),
             ("Central slice", f"S = {ct.central_s:.1f} mm"),
             ("Body area / mean HU", f"{we.area_cm2:.1f} cm² / {we.mean_hu:.1f} HU"),
+            ("Water-equivalent area A<sub>w</sub>", f"{we.aw_cm2:.1f} cm²"),
             ("D<sub>w</sub> central (mean)", f"{we.dw_cm:.2f} cm ({ct.dw_mean_cm:.2f} cm)"),
             (f"f(D<sub>w</sub>), {ct.phantom_cm} cm phantom", f"{ct.conversion_factor:.3f}"),
         ])
         petParams = self._kvTable([
             ("Target", f"{pet.target}, {pet.target_volume_ml:.1f} mL ({pet.target_mass_g:.1f} g)"),
             ("Decay constant λ", f"{pet.decay_constant_per_s:.4e} s⁻¹"),
+            ("Uptake time Δt", (f"{pet.uptake_time_min:.1f} min" + (f" ({meta.get('_timing')})"
+                                if meta.get("_timing") else "")) if pet.uptake_time_min
+             else "not applied"),
+            ("Back-correction e<sup>λΔt</sup>", f"{pet.uptake_factor:.3f}"),
         ])
         image = ("<img src='slice.png' width='240'><br><span class='small'>S = "
                  f"{ct.central_s:.1f} mm. PET (hot scale) fused on CT (W 400 / L 40 HU); "
                  "<font color='#0096c8'><b>body outline</b></font> used for D<sub>w</sub>; "
-                 "<font color='#b8860b'><b>uterus</b></font>.</span>" if withImage else "")
+                 "<font color='#00a050'><b>uterus</b></font>.</span>" if withImage else "")
         warnings = list(ct.warnings)
         if pet.missing_s:
             warnings.append("Sources without S value, not included: " + ", ".join(pet.missing_s))
@@ -564,7 +608,8 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
 
 {h("1 · Internal dose from PET (MIRD)")}
 {petTable}
-<p class='small'>A = C·V; Ã = A/λ (instantaneous uptake, physical decay only); D = Σ Ã·S(uterus ← source).
+<p class='small'>A = C·V at the PET reference time; A₀ = A·e<sup>λΔt</sup> at injection;
+Ã = A₀/λ (instantaneous uptake at injection, physical decay only); D = Σ Ã·S(uterus ← source).
 {selfNote}</p>
 
 {h("2 · External dose from CT (SSDE)")}

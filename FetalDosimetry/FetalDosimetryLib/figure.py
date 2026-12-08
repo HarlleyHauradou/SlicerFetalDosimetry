@@ -4,14 +4,14 @@ Fused PET/CT picture of the central uterus slice for the report (numpy + scipy o
   CT     : grey scale, soft-tissue window (level 40 HU, width 400 HU by default)
   PET    : 'hot' colour map blended over the CT; transparent below 5 % of the display maximum,
            maximum = 99.5th percentile of the PET inside the body on this slice
-  Lines  : body outline used for Dw (cyan) and uterus outline (yellow)
+  Lines  : body outline used for Dw (cyan) and uterus outline (green)
   Framing: cropped to the body with a margin and padded to a square, so the patient is centred
 """
 import numpy as np
 
 CT_WINDOW = (40.0, 400.0)          # level, width (HU)
 BODY_COLOR = (0, 200, 255)
-TARGET_COLOR = (255, 215, 0)
+TARGET_COLOR = (0, 230, 110)       # green: distinct from the hot PET scale
 
 
 def window_gray(hu, level=CT_WINDOW[0], width=CT_WINDOW[1]):

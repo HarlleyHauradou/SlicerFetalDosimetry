@@ -17,6 +17,9 @@ set(MODULE_PYTHON_RESOURCES
   Resources/Data/s_factors/F-18.csv
   Resources/Data/radionuclides.csv
   Resources/Data/phantom_icrp110_af.csv
+  Resources/TestData/FetalPhantom_PET.nrrd
+  Resources/TestData/FetalPhantom_CT.nrrd
+  Resources/TestData/FetalPhantom.seg.nrrd
   )
 
 #-----------------------------------------------------------------------------

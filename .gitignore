@@ -9,3 +9,4 @@ __pycache__/
 *.nii.gz
 *.seg.nrrd
 fetal_dose_report*.csv
+!FetalDosimetry/Resources/TestData/*.nrrd

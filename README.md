@@ -25,18 +25,28 @@ The panel follows four numbered steps, then **Compute fetal dose**.
    `Resources/Data/radionuclides.csv` (ICRP 107) and the S table from
    `Resources/Data/s_factors/<radionuclide>.csv`. Only **F-18** ships with S values; for
    other radionuclides choose a table under *Advanced*.
+   **Uptake time Δt** (injection → PET reference time) is read from the PET header
+   (Radiopharmaceutical Start Time/DateTime, Series Time, Decay Correction); 60 min when it
+   is not found, always editable. With *Back-correct to injection* the activity is taken back
+   to the injection time, A₀ = A·e^{λΔt}, before integrating (Ã = A₀/λ).
 3. **Target and source organs**: the uterus segment is picked automatically. Its phantom mass
    (ICRP 110 adult female, `phantom_icrp110_af.csv`) and the density (1.03 g/mL) are shown, not
-   typed. Every segment with an S value is included by default; segments without one (e.g.
-   gallbladder) are left out. Uncheck a segment to exclude it, or change its S table entry
-   (left and right kidney may both map to `kidneys`).
+   typed. Only segments named like an S table entry are listed, and they are included by
+   default (uncheck to exclude). Segments with other names (gallbladder, helper segments) are
+   left out; *Add segment … as …* includes one under a chosen S entry. Left and right kidney
+   may both map to `kidneys`.
 4. **CT acquisitions**: the first row is filled from the CT volume (z range, per-slice mA
    from DICOM tag 0018,1151 and CTDIvol if the scanner writes tag 0018,9345). Type the CTDIvol
    from the Dose Report when the cell is highlighted. Add one row per other acquisition
    (not per reconstruction); acquisitions that do not overlap the uterus are reported and
    not summed.
 
-*Advanced*: custom S table, self-dose mass correction on/off, 32 or 16 cm CTDI phantom.
+*Advanced*: custom S table, self-dose mass correction on/off, 32 or 16 cm CTDI phantom, and
+**Load test phantom** (synthetic PET/CT/segmentation in `Resources/TestData`, to try the module
+without patient data).
+
+The water-equivalent area A<sub>w</sub> and diameter D<sub>w</sub> are computed automatically on
+the central uterus slice; no helper segment is needed.
 
 Results: summary, two table nodes (PET and CT), **Export CSV** and **Export PDF report**
 (inputs, both components, the central uterus slice with the body outline used for Dw,
@@ -46,8 +56,9 @@ limitations and references). See [docs/example_report.pdf](docs/example_report.p
 
 **PET (MIRD).** For each source organ h, with Segment Statistics computed on the PET grid:
 
-- A_h [MBq] = C_h [Bq/mL] × V_h [mL] / 10⁶
-- Ã_h [MBq·s] = A_h / λ, λ = ln 2 / T½ (instantaneous uptake, physical decay only)
+- A_h [MBq] = C_h [Bq/mL] × V_h [mL] / 10⁶ (at the PET reference time)
+- A₀_h = A_h · e^{λΔt} (back to injection, optional)
+- Ã_h [MBq·s] = A₀_h / λ, λ = ln 2 / T½ (instantaneous uptake at injection, physical decay only)
 - D_uterus = Σ_h Ã_h · S(uterus ← h)
 - Self-dose mass correction: S_corr = S_phantom × m_phantom / m_patient, with
   m_phantom = 80.01 g (ICRP 110 female uterus) and m_patient = V_uterus × 1.03 g/mL.
