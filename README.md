@@ -4,8 +4,8 @@
 undergoing **18F-FDG PET/CT**, using the **uterus as a surrogate for the fetus**
 (Russell et al. 1997; ICRP 84):
 
-```
-D_fetus ≈ D_uterus = D_PET (internal, MIRD) + D_CT (external, SSDE)
+```math
+D_\text{fetus} \approx D_\text{uterus} = \underbrace{D_\text{PET}}_\text{internal, MIRD} + \underbrace{D_\text{CT}}_\text{external, SSDE}
 ```
 
 ![screenshot](docs/images/screenshot.png)
@@ -82,12 +82,13 @@ The panel follows four numbered steps, then **Compute fetal dose**.
    `Resources/Data/radionuclides.csv` (ICRP 107) and the S table from
    `Resources/Data/s_factors/<radionuclide>.csv`. Only **F-18** ships with S values; for
    other radionuclides choose a table under *Advanced*.
-   **Uptake time Δt** (injection → PET reference time) is read from the PET header
+   **Uptake time $\Delta t$** (injection → PET reference time) is read from the PET header
    (Radiopharmaceutical Start Time/DateTime, Series Time, Decay Correction). When the scan time
    was removed (anonymised data), the scan start is estimated from the image creation times
    minus each bed's frame reference time and duration. 60 min when nothing is found; always
    editable. With *Back-correct to injection* the activity is taken back
-   to the injection time, A₀ = A·e^{λΔt}, before integrating (Ã = A₀/λ).
+   to the injection time, $A_0 = A\,e^{\lambda \Delta t}$, before integrating
+   ($\tilde{A} = A_0/\lambda$).
 3. **Target and source organs**: the uterus segment is picked automatically. Its phantom mass
    (ICRP 110 adult female, `phantom_icrp110_af.csv`) and the density (1.03 g/mL) are shown, not
    typed. Only segments named like an S table entry are listed, and they are included by
@@ -104,36 +105,84 @@ The panel follows four numbered steps, then **Compute fetal dose**.
 **Load test phantom** (synthetic PET/CT/segmentation in `Resources/TestData`, to try the module
 without patient data).
 
-The water-equivalent area A<sub>w</sub> and diameter D<sub>w</sub> are computed automatically on
+The water-equivalent area $A_w$ and diameter $D_w$ are computed automatically on
 the central uterus slice; no helper segment is needed.
 
 Results: summary, two table nodes (PET and CT), **Export CSV** and **Export PDF report**
-(inputs, both components, the central uterus slice with the body outline used for Dw,
+(inputs, both components, the central uterus slice with the body outline used for $D_w$,
 limitations and references). See [docs/example_report.pdf](docs/example_report.pdf).
 
 ### Method
 
-**PET (MIRD).** For each source organ h, with Segment Statistics computed on the PET grid:
+**PET (MIRD).** For each source organ $h$, with Segment Statistics computed on the PET grid
+(mean concentration $C_h$ in Bq/mL, volume $V_h$ in mL):
 
-- A_h [MBq] = C_h [Bq/mL] × V_h [mL] / 10⁶ (at the PET reference time)
-- A₀_h = A_h · e^{λΔt} (back to injection, optional)
-- Ã_h [MBq·s] = A₀_h / λ, λ = ln 2 / T½ (instantaneous uptake at injection, physical decay only)
-- D_uterus = Σ_h Ã_h · S(uterus ← h)
-- Self-dose mass correction: S_corr = S_phantom × m_phantom / m_patient, with
-  m_phantom = 80.01 g (ICRP 110 female uterus) and m_patient = V_uterus × 1.03 g/mL.
+```math
+A_h\,[\mathrm{MBq}] = \frac{C_h\,V_h}{10^{6}}
+\qquad \text{(activity at the PET reference time)}
+```
+
+```math
+A_{0,h} = A_h\, e^{\lambda \Delta t},
+\qquad \lambda = \frac{\ln 2}{T_{1/2}}
+\qquad \text{(back to injection, optional)}
+```
+
+```math
+\tilde{A}_h\,[\mathrm{MBq\,s}] = \int_0^{\infty} A_{0,h}\, e^{-\lambda t}\,dt = \frac{A_{0,h}}{\lambda}
+\qquad \text{(instantaneous uptake at injection, physical decay only)}
+```
+
+```math
+D_\text{uterus} = \sum_h \tilde{A}_h \; S(\text{uterus} \leftarrow h)
+```
+
+Self-dose mass correction, with $m_\text{phantom} = 80.01$ g (ICRP 110 adult female uterus)
+and $\rho = 1.03$ g/mL:
+
+```math
+S_\text{corr}(\text{uterus} \leftarrow \text{uterus}) = S_\text{phantom}\,
+\frac{m_\text{phantom}}{m_\text{patient}},
+\qquad m_\text{patient} = \rho\, V_\text{uterus}
+```
 
 **CT (SSDE, AAPM Reports 204 and 220).**
 
-1. Coverage: only acquisitions whose z range overlaps the uterus are included
-   (DICOM z = Slicer S; e.g. "I100" in a Dose Report = S −100 mm).
-2. Local CTDIvol = CTDIvol × mean mA over the uterus slices / mean mA over the series,
-   from DICOM tag (0018,1151). Without per-slice mA the series CTDIvol is used.
-3. Water-equivalent diameter on the central uterus slice: body = HU > −500, largest
-   connected component (removes the table), holes filled; Aw = Σ (HU/1000 + 1) · pixel area;
-   Dw = 2 √(Aw/π).
-4. f = 3.704369 · exp(−0.03671937 · Dw) for the 32 cm phantom
-   (1.874799 · exp(−0.03871313 · Dw) for 16 cm).
-5. SSDE = f × local CTDIvol (±25 %, Hardy et al. 2019).
+1. Coverage: only acquisitions whose $z$ range overlaps the uterus are included
+   (DICOM $z$ = Slicer S; e.g. "I100" in a Dose Report = S −100 mm).
+2. Local CTDIvol from the per-slice tube current $I$ (DICOM tag 0018,1151). Without
+   per-slice mA the series CTDIvol is used.
+
+   ```math
+   \mathrm{CTDI}_\text{vol,local} = \mathrm{CTDI}_\text{vol}\,
+   \frac{\overline{I}_\text{uterus slices}}{\overline{I}_\text{series}}
+   ```
+
+3. Water-equivalent area and diameter on the central uterus slice. The body mask is
+   HU > −500, largest connected component (removes the table), holes filled:
+
+   ```math
+   A_w = \sum_{\text{body}} \left(\frac{\mathrm{HU}}{1000} + 1\right) A_\text{pixel},
+   \qquad D_w = 2\sqrt{\frac{A_w}{\pi}}
+   ```
+
+4. Size conversion factor (AAPM 204 exponential fit):
+
+   ```math
+   f(D_w) =
+   \begin{cases}
+   3.704369\; e^{-0.03671937\, D_w} & \text{32 cm (body) phantom}\\
+   1.874799\; e^{-0.03871313\, D_w} & \text{16 cm (head) phantom}
+   \end{cases}
+   \qquad (D_w \text{ in cm})
+   ```
+
+5. Size-specific dose estimate, taken as the uterine dose from the CT (±25 %, Hardy et al.
+   2019):
+
+   ```math
+   \mathrm{SSDE} = f(D_w)\; \mathrm{CTDI}_\text{vol,local}
+   ```
 
 The physics is checked by unit tests (`tests/`) with generic values and synthetic images,
 and by the module self-test.
@@ -153,7 +202,7 @@ This software is for research and education. It is not a medical device.
 
 | File | Content | Source |
 |---|---|---|
-| `s_factors/F-18.csv` | S(uterus ← source) for 18F | OpenDose, ICRP 110 adult female (Chauvin et al., J Nucl Med 2020;61:1514) |
+| `s_factors/F-18.csv` | $S(\text{uterus} \leftarrow \text{source})$ for 18F | OpenDose, ICRP 110 adult female (Chauvin et al., J Nucl Med 2020;61:1514) |
 | `radionuclides.csv` | physical half-lives | ICRP Publication 107 |
 | `phantom_icrp110_af.csv` | organ masses | OpenDose phantom (uterus), ICRP 89 reference adult female (others) |
 
