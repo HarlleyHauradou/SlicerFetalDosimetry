@@ -242,20 +242,45 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         box = _section(self.layout, "Results", collapsed=True)
         self.resultsBox = box
         rl = qt.QVBoxLayout(box)
-        self.summaryLabel = qt.QLabel("")
-        self.summaryLabel.wordWrap = True
-        self.summaryLabel.setTextInteractionFlags(qt.Qt.TextSelectableByMouse)
-        rl.addWidget(self.summaryLabel)
-        rl.addWidget(qt.QLabel("PET component (MIRD):"))
-        self.petView = slicer.qMRMLTableView()
-        self.petView.setMRMLScene(slicer.mrmlScene)
-        self.petView.setMinimumHeight(180)
-        rl.addWidget(self.petView)
-        rl.addWidget(qt.QLabel("CT component (SSDE):"))
-        self.ctView = slicer.qMRMLTableView()
-        self.ctView.setMRMLScene(slicer.mrmlScene)
-        self.ctView.setMinimumHeight(110)
-        rl.addWidget(self.ctView)
+        rl.setSpacing(6)
+
+        # totals: one card per number
+        cards = qt.QHBoxLayout()
+        self.totalCard, self.petCard, self.ctCard, self.shareCard = (
+            self._card(cards, title, main) for title, main in
+            (("Fetal dose", True), ("PET (MIRD)", False), ("CT (SSDE)", False), ("CT share", False)))
+        rl.addLayout(cards)
+        self.warnLabel = qt.QLabel()
+        self.warnLabel.wordWrap = True
+        self.warnLabel.setStyleSheet(WARN_STYLE)
+        self.warnLabel.visible = False
+        rl.addWidget(self.warnLabel)
+
+        # details: label / value grid
+        self.detailForm = qt.QFormLayout()
+        self.detailForm.setLabelAlignment(qt.Qt.AlignRight)
+        self.detailForm.setHorizontalSpacing(10)
+        self.detailForm.setVerticalSpacing(2)
+        self.details = {}
+        for key in ("Target", "Uptake time", "Uterus extent (S)", "Central slice",
+                    "Body area / mean HU", "Aw / Dw", "f (CTDI phantom)"):
+            value = qt.QLabel("–")
+            value.setTextInteractionFlags(qt.Qt.TextSelectableByMouse)
+            self.details[key] = value
+            self.detailForm.addRow(key + ":", value)
+        rl.addLayout(self.detailForm)
+
+        rl.addWidget(self._subtitle("Internal dose from PET (MIRD) · S in mGy/(MBq·s)"))
+        self.petResultTable = self._resultTable(
+            ["Source", "V (mL)", "A₀ (MBq)", "Ã (MBq·s)", "S", "D (mGy)"])
+        rl.addWidget(self.petResultTable)
+        rl.addWidget(self._subtitle("External dose from CT (SSDE) · CTDI in mGy"))
+        self.ctResultTable = self._resultTable(
+            ["Acquisition", "Covers", "CTDIvol", "mA ut./ser.", "CTDI local", "SSDE (mGy)"])
+        rl.addWidget(self.ctResultTable)
+        rl.addWidget(_hint("Full tables (all columns) are in the scene as table nodes and in the "
+                           "CSV and PDF exports."))
+
         row = qt.QHBoxLayout()
         self.exportCsvButton = qt.QPushButton("Export CSV...")
         self.exportPdfButton = qt.QPushButton("Export PDF report...")
@@ -263,10 +288,16 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             b.enabled = False
             row.addWidget(b)
         rl.addLayout(row)
-        lim = qt.QLabel("<b>Limitations</b><ul>" + "".join(
-            f"<li>{x}</li>" for x in logic_module.LIMITATIONS) + "</ul>")
-        lim.wordWrap = True
-        rl.addWidget(lim)
+
+        limBox = ctk.ctkCollapsibleGroupBox()
+        limBox.title = "Limitations"
+        limBox.collapsed = True
+        ll = qt.QVBoxLayout(limBox)
+        for item in logic_module.LIMITATIONS:
+            label = qt.QLabel("• " + item)
+            label.wordWrap = True
+            ll.addWidget(label)
+        rl.addWidget(limBox)
 
         self.layout.addStretch(1)
 
@@ -693,37 +724,117 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self.lastCt = self.logic.computeCt(ct, seg, targetSegId, series, phantomCm, pet)
             zero = [s.name for s in self.lastCt.series if s.covers and s.local.ctdivol_series <= 0]
             petTable, ctTable = self.logic.writeTables(self.lastPet, self.lastCt)
-            self.petView.setMRMLTableNode(petTable)
-            self.ctView.setMRMLTableNode(ctTable)
             self.showSummary(zero)
             self.exportCsvButton.enabled = self.exportPdfButton.enabled = True
             self.resultsBox.collapsed = False
+
+    # ------------------------------------------------------------ results panel
+    @staticmethod
+    def _card(layout, title, main):
+        frame = qt.QFrame()
+        frame.setFrameShape(qt.QFrame.StyledPanel)
+        frame.setStyleSheet("QFrame { background: %s; border-radius: 4px; }"
+                            % ("#125e6e" if main else "palette(alternate-base)"))
+        v = qt.QVBoxLayout(frame)
+        v.setContentsMargins(8, 4, 8, 4)
+        v.setSpacing(0)
+        t = qt.QLabel(title.upper())
+        t.setStyleSheet("font-size: 8pt;" + (" color: white;" if main else ""))
+        value = qt.QLabel("–")
+        value.setStyleSheet("font-weight: bold; font-size: %s;" % ("15pt; color: white" if main
+                                                                    else "11pt"))
+        v.addWidget(t)
+        v.addWidget(value)
+        layout.addWidget(frame, 3 if main else 2)
+        return value
+
+    @staticmethod
+    def _subtitle(text):
+        label = qt.QLabel(text)
+        label.setStyleSheet("font-weight: bold; margin-top: 4px;")
+        return label
+
+    @staticmethod
+    def _resultTable(headers):
+        t = qt.QTableWidget(0, len(headers))
+        t.setHorizontalHeaderLabels(headers)
+        t.verticalHeader().visible = False
+        t.setEditTriggers(qt.QAbstractItemView.NoEditTriggers)
+        t.setSelectionMode(qt.QAbstractItemView.NoSelection)
+        t.setAlternatingRowColors(True)
+        t.setVerticalScrollBarPolicy(qt.Qt.ScrollBarAlwaysOff)
+        t.verticalHeader().setSectionResizeMode(qt.QHeaderView.Fixed)
+        t.verticalHeader().setDefaultSectionSize(22)
+        t.setWordWrap(False)
+        t.horizontalHeader().setSectionResizeMode(qt.QHeaderView.Stretch)
+        t.horizontalHeader().setSectionResizeMode(0, qt.QHeaderView.ResizeToContents)
+        t.setFixedHeight(t.horizontalHeader().height + 4)
+        return t
+
+    @staticmethod
+    def _fillResultTable(t, rows, boldLast=True):
+        t.setRowCount(len(rows))
+        for r, row in enumerate(rows):
+            for c, value in enumerate(row):
+                item = qt.QTableWidgetItem(str(value))
+                item.setTextAlignment((qt.Qt.AlignLeft if c == 0 else qt.Qt.AlignRight)
+                                      | qt.Qt.AlignVCenter)
+                if boldLast and r == len(rows) - 1:
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                t.setItem(r, c, item)
+        h = t.horizontalHeader().height + 2 * t.frameWidth
+        for r in range(t.rowCount):
+            h += t.rowHeight(r)
+        t.setFixedHeight(h)
 
     def showSummary(self, zeroCtdi=()):
         p, c = self.lastPet, self.lastCt
         total = p.total_mgy + c.total_mgy
         we = c.water_eq_central
-        frac = f"{100 * c.total_mgy / total:.0f} %" if total else "-"
-        text = (f"<b>Fetal dose (uterus) = {total:.2f} mGy</b> "
-                f"(PET {p.total_mgy:.2f} mGy + CT {c.total_mgy:.2f} mGy; CT = {frac})<br>"
-                f"Target volume {p.target_volume_ml:.1f} mL (mass {p.target_mass_g:.1f} g); "
-                f"uptake Δt {p.uptake_time_min:.1f} min (×{p.uptake_factor:.3f}); "
-                f"z range {c.target_range[0]:.2f} to {c.target_range[1]:.2f} mm; "
-                f"central slice S = {c.central_s:.2f} mm.<br>"
-                f"Central slice: body area {we.area_cm2:.1f} cm², mean {we.mean_hu:.1f} HU, "
-                f"A<sub>w</sub> = {we.aw_cm2:.1f} cm², "
-                f"Dw = {we.dw_cm:.2f} cm (mean over uterus {c.dw_mean_cm:.2f} cm), "
-                f"f({c.phantom_cm} cm) = {c.conversion_factor:.3f}.")
+        self.totalCard.text = f"{total:.2f} mGy"
+        self.petCard.text = f"{p.total_mgy:.2f} mGy"
+        self.ctCard.text = f"{c.total_mgy:.2f} mGy"
+        self.shareCard.text = f"{100 * c.total_mgy / total:.0f} %" if total else "–"
+
+        d = self.details
+        d["Target"].text = (f"{p.target}, {p.target_volume_ml:.1f} mL ({p.target_mass_g:.1f} g)")
+        d["Uptake time"].text = (f"{p.uptake_time_min:.1f} min, factor ×{p.uptake_factor:.3f}"
+                                 if p.uptake_time_min else "not applied")
+        d["Uterus extent (S)"].text = f"{c.target_range[1]:.1f} to {c.target_range[0]:.1f} mm"
+        d["Central slice"].text = f"S = {c.central_s:.1f} mm"
+        d["Body area / mean HU"].text = f"{we.area_cm2:.1f} cm² / {we.mean_hu:.1f} HU"
+        d["Aw / Dw"].text = (f"{we.aw_cm2:.1f} cm² / {we.dw_cm:.2f} cm "
+                             f"(mean over uterus {c.dw_mean_cm:.2f} cm)")
+        d["f (CTDI phantom)"].text = f"{c.conversion_factor:.3f} ({c.phantom_cm} cm)"
+
+        petRows = [[r.source + (" *" if r.self_dose else ""), f"{r.volume_ml:.1f}",
+                    f"{r.activity_injection_mbq:.3f}", f"{r.cumulated_mbq_s:,.0f}",
+                    f"{r.s_used:.3e}", f"{r.dose_mgy:.4f}"] for r in p.sources]
+        petRows.append(["Total", "", "", "", "", f"{p.total_mgy:.3f}"])
+        self._fillResultTable(self.petResultTable, petRows)
+        ctRows = []
+        for s in c.series:
+            loc = s.local
+            ctRows.append([s.name, "yes" if s.covers else "no",
+                           f"{loc.ctdivol_series:.2f}" if loc else "–",
+                           (f"{loc.ma_mean_target:.0f}/{loc.ma_mean_series:.0f}"
+                            if loc and loc.modulation_corrected else "n/a"),
+                           f"{loc.ctdivol_local:.2f}" if loc else "–",
+                           f"{s.ssde_mgy:.2f}" if s.covers else "–"])
+        ctRows.append(["Total", "", "", "", "", f"{c.total_mgy:.2f}"])
+        self._fillResultTable(self.ctResultTable, ctRows)
+
         warn = list(c.warnings)
         if p.missing_s:
             warn.append("Sources without S value, not included: " + ", ".join(p.missing_s))
         if zeroCtdi:
             warn.append("CTDIvol is zero for: " + ", ".join(zeroCtdi) + " (type it in step 4)")
-        for w in warn:
-            text += f"<br><span style='{WARN_STYLE}'>{w}</span>"
         if total >= 100:
-            text += "<br><span style='color:#b00'>Above ~100 mGy deterministic threshold.</span>"
-        self.summaryLabel.text = text
+            warn.append("At or above the ~100 mGy threshold for deterministic effects.")
+        self.warnLabel.text = "\n".join("⚠ " + w for w in warn)
+        self.warnLabel.visible = bool(warn)
 
     def reportMeta(self):
         nuclide = self.nuclideCombo.currentText
