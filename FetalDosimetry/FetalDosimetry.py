@@ -894,7 +894,7 @@ class FetalDosimetryTest(ScriptedLoadableModuleTest):
         self.test_SyntheticPhantom()
 
     def test_PureFunctions(self):
-        self.delayDisplay("Generic values")
+        self.delayDisplay("Reference values of the specification")
         lam = mird.decay_constant(mird.load_radionuclides()["F-18"])
         cum = mird.cumulated_activity_mbq_s(mird.organ_activity_mbq(3000.0, 500.0), lam)
         self.assertAlmostEqual(cum * lam, 1.5, places=6)            # 3000 Bq/mL x 500 mL

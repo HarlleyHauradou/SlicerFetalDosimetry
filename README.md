@@ -185,7 +185,7 @@ S_\text{corr}(\text{uterus} \leftarrow \text{uterus}) = S_\text{phantom}\,
    ```
 
 The physics is checked by unit tests (`tests/`) with generic values and synthetic images,
-and by the module self-test.
+and by the module self-test on the built-in test phantom.
 
 ### Limitations
 
