@@ -1,0 +1,10 @@
+# S(uterus <- source) for 18F, ICRP 110 adult female phantom, from OpenDose (Chauvin et al., J Nucl Med 2020;61:1514).
+# Units: mGy/(MBq*s). The 'uterus' row is the phantom self-dose value before mass correction
+# (phantom uterus mass 80.01 g). Edit or extend this file for other sources or radionuclides.
+source,S_mGy_per_MBq_s,reference
+spleen,9.788e-08,OpenDose ICRP110 AF
+kidneys,2.732e-07,OpenDose ICRP110 AF
+liver,1.143e-07,OpenDose ICRP110 AF
+pancreas,2.59e-07,OpenDose ICRP110 AF
+urinary bladder,5.112e-05,OpenDose ICRP110 AF
+uterus,5.731e-04,OpenDose ICRP110 AF (self-dose; mass-corrected in the module)

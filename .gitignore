@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+# patient data and reports never go to the repository
+*.dcm
+*.nrrd
+*.nii
+*.nii.gz
+*.seg.nrrd
+fetal_dose_report*.csv

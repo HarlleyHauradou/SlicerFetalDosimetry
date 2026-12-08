@@ -1,0 +1,16 @@
+cff-version: 1.2.0
+message: "If you use this software, cite the versioned source and the methods it implements (MIRD/OpenDose, AAPM Reports 204 and 220)."
+title: "SlicerFetalDosimetry"
+type: software
+authors:
+  - family-names: Hauradou
+    given-names: Harlley
+version: 0.1.0
+license: Apache-2.0
+repository-code: "https://github.com/HarlleyHauradou/SlicerFetalDosimetry"
+keywords:
+  - 3D Slicer
+  - fetal dose
+  - PET/CT
+  - MIRD
+  - SSDE
