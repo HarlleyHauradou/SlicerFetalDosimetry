@@ -1,3 +1,4 @@
+# Radionuclide: F-18. Phantom: ICRP 110 adult female. Target: uterus.
 # S(uterus <- source) for 18F, ICRP 110 adult female phantom, from OpenDose (Chauvin et al., J Nucl Med 2020;61:1514).
 # Units: mGy/(MBq*s). The 'uterus' row is the phantom self-dose value before mass correction
 # (phantom uterus mass 80.01 g). Edit or extend this file for other sources or radionuclides.

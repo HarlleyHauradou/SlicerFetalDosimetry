@@ -1,0 +1,13 @@
+# Organ masses of the ICRP 110 adult female reference phantom.
+# uterus: value of the phantom used by OpenDose (Chauvin et al. 2020). Others: ICRP 89 reference
+# adult female values, to which the ICRP 110 voxel phantom is adjusted.
+# Only the target organ mass enters the calculation (self-dose mass correction).
+organ,mass_g,source
+uterus,80.01,OpenDose ICRP 110 AF
+urinary bladder,40,ICRP 89 (wall)
+kidneys,275,ICRP 89
+liver,1400,ICRP 89
+spleen,130,ICRP 89
+pancreas,120,ICRP 89
+gallbladder,8,ICRP 89 (wall)
+ovaries,11,ICRP 89

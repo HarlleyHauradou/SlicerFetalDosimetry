@@ -1,0 +1,16 @@
+# Physical half-lives. Source: ICRP Publication 107 (Nuclear decay data for dosimetric calculations, 2008).
+# An S table for the radionuclide must exist in s_factors/<name>.csv (or be chosen under Advanced).
+name,half_life,unit
+F-18,109.77,min
+C-11,20.39,min
+N-13,9.965,min
+O-15,2.037,min
+Ga-68,67.629,min
+Cu-64,12.700,h
+Zr-89,78.41,h
+Tc-99m,6.015,h
+I-123,13.27,h
+In-111,2.8047,d
+I-131,8.0207,d
+Lu-177,6.647,d
+Y-90,64.10,h

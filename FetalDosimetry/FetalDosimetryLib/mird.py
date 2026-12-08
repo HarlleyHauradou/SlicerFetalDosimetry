@@ -23,6 +23,7 @@ This module has no dependency on Slicer so it can be tested with plain pytest.
 """
 import csv
 import math
+import os
 from dataclasses import dataclass, field
 
 F18_HALF_LIFE_MIN = 109.77          # 18F physical half-life (min)
@@ -63,18 +64,44 @@ def mass_corrected_self_s(s_phantom, phantom_mass_g, patient_volume_ml,
     return s_phantom * phantom_mass_g / patient_mass_g
 
 
+def _csv_rows(path):
+    with open(path, newline="", encoding="utf-8") as f:
+        rows = [line for line in f if line.strip() and not line.lstrip().startswith("#")]
+    return list(csv.DictReader(rows))
+
+
+DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "Resources", "Data")
+_UNIT_TO_MIN = {"s": 1.0 / 60.0, "min": 1.0, "h": 60.0, "d": 1440.0, "y": 525960.0}
+
+
+def load_radionuclides(path=None):
+    """{name: half-life in minutes} from radionuclides.csv (columns name, half_life, unit)."""
+    path = path or os.path.join(DATA_DIR, "radionuclides.csv")
+    return {r["name"].strip(): float(r["half_life"]) * _UNIT_TO_MIN[r["unit"].strip()]
+            for r in _csv_rows(path)}
+
+
+def s_table_path(radionuclide):
+    """Bundled S table for a radionuclide (Resources/Data/s_factors/<name>.csv), or None."""
+    path = os.path.join(DATA_DIR, "s_factors", f"{radionuclide}.csv")
+    return path if os.path.isfile(path) else None
+
+
+def load_phantom_masses(path=None):
+    """{normalized organ name: (mass in g, source)} of the reference phantom."""
+    path = path or os.path.join(DATA_DIR, "phantom_icrp110_af.csv")
+    return {normalize_name(r["organ"]): (float(r["mass_g"]), r.get("source", "").strip())
+            for r in _csv_rows(path)}
+
+
 def load_s_factors(path):
     """Read the S-factor table: CSV with columns 'source' and 'S_mGy_per_MBq_s'.
 
     Returns {normalized source name: S}. Extra columns (e.g. 'reference') are ignored,
     lines starting with '#' are comments.
     """
-    table = {}
-    with open(path, newline="", encoding="utf-8") as f:
-        rows = (line for line in f if line.strip() and not line.lstrip().startswith("#"))
-        for row in csv.DictReader(rows):
-            table[normalize_name(row["source"])] = float(row["S_mGy_per_MBq_s"])
-    return table
+    return {normalize_name(r["source"]): float(r["S_mGy_per_MBq_s"]) for r in _csv_rows(path)}
 
 
 @dataclass

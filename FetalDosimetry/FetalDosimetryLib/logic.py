@@ -63,6 +63,7 @@ class CtResult:
     conversion_factor: float
     phantom_cm: int
     series: list = field(default_factory=list)
+    central_rgb: object = None      # uint8 (rows, cols, 3): CT + body (cyan) + uterus (yellow)
 
     @property
     def total_mgy(self):
@@ -79,9 +80,8 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
                 for i in range(seg.GetNumberOfSegments())]
 
     @staticmethod
-    def defaultSFactorsPath():
-        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        return os.path.join(here, "Resources", "Data", "s_factors_icrp110_female_uterus.csv")
+    def defaultSFactorsPath(radionuclide="F-18"):
+        return mird.s_table_path(radionuclide)
 
     # ------------------------------------------------------- (1) statistics
     def segmentStatistics(self, segmentationNode, petVolumeNode, segmentIds):
@@ -174,24 +174,37 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
         f = ssde.ssde_conversion_factor(central.dw_cm, phantomCm)
 
         result = CtResult(targetRange, float(sCoords[kc]), central, float(np.mean(dwAll)), f,
-                          phantomCm)
+                          phantomCm, central_rgb=self.sliceOverlay(hu[kc], mask[kc]))
         for s in series:
             zr = (s.z_start, s.z_end)
             ov = ssde.overlap_mm(zr, targetRange)
             r = CtSeriesResult(s.name, zr, ov, ov > 0)
             if not r.covers:
-                r.note = "does not cover the uterus (not included)"
+                r.note = "outside uterus"
                 result.series.append(r)
                 continue
             curve = self.readTubeCurrent(s.ma_volume_node)
             if curve is None:
                 r.local = ssde.local_ctdivol(s.ctdivol)
-                r.note = "no per-slice mA available: series CTDIvol used"
+                r.note = "no per-slice mA"
             else:
                 r.local = ssde.local_ctdivol(s.ctdivol, curve["z"], curve["ma"], targetRange)
             r.ssde_mgy = f * r.local.ctdivol_local
             result.series.append(r)
         return result
+
+    @staticmethod
+    def sliceOverlay(huSlice, targetSlice, window=(-160.0, 240.0)):
+        """RGB picture of the central slice for the report: CT in soft-tissue window, outline of
+        the body mask used for Dw (cyan) and of the uterus (yellow)."""
+        from scipy import ndimage
+        lo, hi = window
+        gray = (np.clip((np.asarray(huSlice, float) - lo) / (hi - lo), 0, 1) * 255).astype(np.uint8)
+        rgb = np.repeat(gray[..., None], 3, axis=2)
+        for mask, color in ((ssde.body_mask(huSlice), (0, 220, 255)), (targetSlice, (255, 220, 0))):
+            edge = mask & ~ndimage.binary_erosion(mask, iterations=2)
+            rgb[edge] = color
+        return rgb
 
     def seriesFromVolume(self, volumeNode):
         """Prefill a CtSeries (z range, CTDIvol if present) from a DICOM-loaded volume."""
@@ -216,7 +229,10 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
         for i, row in enumerate(rows):
             for j, v in enumerate(row):
                 table.SetValue(i, j, vtk.vtkVariant(str(v)))
-        tableNode.SetUseColumnNameAsColumnHeader(True)
+        if hasattr(tableNode, "SetUseColumnTitleAsColumnHeader"):     # Slicer >= 5.x
+            tableNode.SetUseColumnTitleAsColumnHeader(True)
+        else:
+            tableNode.SetUseColumnNameAsColumnHeader(True)
         tableNode.SetLocked(True)
         tableNode.Modified()
 
@@ -231,15 +247,15 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
 
     PET_HEADERS = ["Source", "V (mL)", "C (Bq/mL)", "A (MBq)", "Ã (MBq·s)",
                    "S table (mGy/MBq·s)", "S used (mGy/MBq·s)", "D uterus (mGy)"]
-    CT_HEADERS = ["Series", "z range (mm)", "Overlap (mm)", "CTDIvol (mGy)", "mA series",
-                  "mA uterus", "CTDI local (mGy)", "Dw (cm)", "f", "SSDE (mGy)", "Note"]
+    CT_HEADERS = ["Acquisition", "z start / end (mm)", "Overlap (mm)", "CTDIvol (mGy)",
+                  "mA series", "mA uterus", "CTDI local (mGy)", "Dw (cm)", "f", "SSDE (mGy)", "Note"]
 
     @staticmethod
     def ctRows(ct):
         rows = []
         for s in ct.series:
             loc = s.local
-            rows.append([s.name, f"{s.z_range[0]:.2f} to {s.z_range[1]:.2f}", f"{s.overlap_mm:.1f}",
+            rows.append([s.name, f"{s.z_range[0]:.1f} / {s.z_range[1]:.1f}", f"{s.overlap_mm:.1f}",
                          f"{loc.ctdivol_series:.2f}" if loc else "",
                          f"{loc.ma_mean_series:.1f}" if loc and loc.modulation_corrected else "",
                          f"{loc.ma_mean_target:.1f}" if loc and loc.modulation_corrected else "",
@@ -296,3 +312,93 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
             w.writerow(["Limitations"])
             for item in LIMITATIONS:
                 w.writerow([item])
+
+    # ------------------------------------------------------------ PDF report
+    @staticmethod
+    def rgbToQImage(rgb):
+        """numpy RGB array -> QImage, through a temporary PNG written by VTK."""
+        import qt
+        from vtk.util import numpy_support
+        if rgb is None:
+            return None
+        rows, cols = rgb.shape[:2]
+        image = vtk.vtkImageData()
+        image.SetDimensions(cols, rows, 1)
+        flat = np.ascontiguousarray(rgb[::-1]).reshape(-1, 3)   # VTK origin is bottom-left
+        image.GetPointData().SetScalars(numpy_support.numpy_to_vtk(flat, deep=True))
+        path = os.path.join(slicer.app.temporaryPath, "FetalDosimetry_central_slice.png")
+        writer = vtk.vtkPNGWriter()
+        writer.SetFileName(path)
+        writer.SetInputData(image)
+        writer.Write()
+        q = qt.QImage(path)
+        return None if q.isNull() else q
+
+    def reportHtml(self, pet, ct, meta, withImage):
+        total = pet.total_mgy + ct.total_mgy
+        frac = f"{100 * ct.total_mgy / total:.0f} %" if total else "-"
+        we = ct.water_eq_central
+
+        def table(headers, rows):
+            head = "".join(f"<th>{h}</th>" for h in headers)
+            body = "".join("<tr>" + "".join(f"<td>{v}</td>" for v in r) + "</tr>" for r in rows)
+            return f"<table class='t' cellspacing='0' cellpadding='3'><tr>{head}</tr>{body}</table>"
+
+        metaRows = "".join(f"<tr><td><b>{k}</b></td><td>{v}</td></tr>" for k, v in meta.items())
+        missing = (f"<p class='warn'>Sources without S value (not included): "
+                   f"{', '.join(pet.missing_s)}</p>" if pet.missing_s else "")
+        image = ("<p><img src='slice.png' width='300'><br>"
+                 f"<i>Central uterus slice (S = {ct.central_s:.2f} mm): body outline used for "
+                 "D<sub>w</sub> in cyan, uterus in yellow.</i></p>" if withImage else "")
+        limits = "".join(f"<li>{x}</li>" for x in LIMITATIONS)
+        return f"""
+<html><head><style>
+ body {{ font-family: sans-serif; font-size: 9pt; }}
+ h1 {{ font-size: 15pt; color: #125e6e; }} h2 {{ font-size: 11pt; color: #125e6e; }}
+ .t {{ font-size: 7.5pt; }}
+ .t th {{ background: #e3eef0; border: 1px solid #999; }} .t td {{ border: 1px solid #bbb; }}
+ .box {{ background: #f3f8f9; border: 1px solid #125e6e; padding: 6px; font-size: 11pt; }}
+ .warn {{ color: #b35900; }}
+</style></head><body>
+<h1>Fetal dose estimate: PET/CT</h1>
+<table>{metaRows}</table>
+<p class='box'><b>Fetal dose (uterus as surrogate) = {total:.2f} mGy</b><br>
+PET (internal, MIRD) {pet.total_mgy:.2f} mGy + CT (external, SSDE) {ct.total_mgy:.2f} mGy;
+CT fraction {frac}.</p>
+<h2>PET component (MIRD)</h2>
+<p>Target {pet.target}: V = {pet.target_volume_ml:.1f} mL, mass {pet.target_mass_g:.1f} g;
+λ = {pet.decay_constant_per_s:.4e} s⁻¹. Ã = A/λ (instantaneous uptake, physical decay only);
+D = Σ Ã·S; self-dose S rescaled by phantom mass / patient mass.</p>
+{table(self.PET_HEADERS, self.petRows(pet))}
+{missing}
+<h2>CT component (SSDE)</h2>
+<p>Uterus z range {ct.target_range[0]:.2f} to {ct.target_range[1]:.2f} mm; central slice
+S = {ct.central_s:.2f} mm: body area {we.area_cm2:.1f} cm², mean {we.mean_hu:.1f} HU,
+D<sub>w</sub> = {we.dw_cm:.2f} cm (mean over uterus {ct.dw_mean_cm:.2f} cm),
+f({ct.phantom_cm} cm) = {ct.conversion_factor:.3f}. Local CTDIvol = CTDIvol × mean mA (uterus) /
+mean mA (series). SSDE = f × local CTDIvol (±25 %).</p>
+{table(self.CT_HEADERS, self.ctRows(ct))}
+{image}
+<h2>Limitations</h2><ul>{limits}</ul>
+<h2>References</h2>
+<p>Russell et al., Health Phys 1997;73:756. ICRP 84; ICRP 107; ICRP 110; ICRP 128.
+Bolch et al., MIRD Pamphlet 21, J Nucl Med 2009;50:477. Chauvin et al. (OpenDose),
+J Nucl Med 2020;61:1514. AAPM Reports 204 and 220. Hardy et al., Med Phys 2019;46(6).</p>
+<p><i>Generated by the 3D Slicer extension SlicerFetalDosimetry. For research and education;
+not a medical device. Results must be reviewed by a qualified medical physicist.</i></p>
+</body></html>"""
+
+    def exportPdf(self, path, pet, ct, meta, withImage=True):
+        """Write a one-document PDF report (Qt text document printed to PDF)."""
+        import qt
+        image = self.rgbToQImage(ct.central_rgb) if withImage else None
+        doc = qt.QTextDocument()
+        if image is not None:
+            doc.addResource(qt.QTextDocument.ImageResource, qt.QUrl("slice.png"), image)
+        doc.setHtml(self.reportHtml(pet, ct, meta, image is not None))
+        printer = qt.QPrinter(qt.QPrinter.HighResolution)
+        printer.setOutputFormat(qt.QPrinter.PdfFormat)
+        printer.setPageSize(qt.QPageSize(qt.QPageSize.A4))
+        printer.setPageMargins(qt.QMarginsF(15, 15, 15, 15), qt.QPageLayout.Millimeter)
+        printer.setOutputFileName(path)
+        doc.print_(printer)

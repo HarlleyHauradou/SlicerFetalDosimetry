@@ -14,29 +14,33 @@ D_fetus ≈ D_uterus = D_PET (internal, MIRD) + D_CT (external, SSDE)
 
 ## Module: Fetal Dosimetry (category *Nuclear Medicine*)
 
-### Inputs
-
-| Input | Notes |
-|---|---|
-| PET volume | Activity concentration in **Bq/mL** (BQML series) |
-| CT volume | HU, used for the water-equivalent diameter (e.g. the STANDARD reconstruction of the whole-body CT) |
-| Segmentation | Uterus plus the source organs (bladder, kidneys, liver, spleen, pancreas, …) |
-| S factor table | CSV `source,S_mGy_per_MBq_s` with S(uterus ← source). Default: 18F, OpenDose, ICRP 110 adult female |
-| CT acquisitions | One row per **acquisition** (not per reconstruction): CTDIvol and z range from the Dose Report, and optionally a volume of that acquisition loaded from DICOM to read the per-slice tube current |
-
 ### Workflow
 
-1. Load the PET and CT series from the DICOM database and segment the organs
+The panel follows four numbered steps, then **Compute fetal dose**.
+
+1. **Images**: PET in activity concentration (**Bq/mL**, BQML series), CT in HU that covers the
+   uterus (e.g. the STANDARD reconstruction of the whole-body CT), and the segmentation
    (Segment Editor or TotalSegmentator).
-2. Open **Fetal Dosimetry**, choose the PET, CT and segmentation. Check that each segment is
-   mapped to the right S table entry (matched by name; several segments may map to one
-   source, e.g. left and right kidney → `kidneys`).
-3. Add every CT acquisition from the Dose Report. Selecting a DICOM-loaded volume of the
-   acquisition in *mA from volume* fills the z range and enables the modulation correction.
-   A reconstruction of the same acquisition (same Acquisition Number) has the same
-   per-slice mA and can be used.
-4. **Compute fetal dose**. Results appear as two table nodes (PET and CT) and a summary;
-   **Export CSV report** writes everything, including the limitations.
+2. **Radiopharmaceutical**: choose the radionuclide. The half-life comes from
+   `Resources/Data/radionuclides.csv` (ICRP 107) and the S table from
+   `Resources/Data/s_factors/<radionuclide>.csv`. Only **F-18** ships with S values; for
+   other radionuclides choose a table under *Advanced*.
+3. **Target and source organs**: the uterus segment is picked automatically. Its phantom mass
+   (ICRP 110 adult female, `phantom_icrp110_af.csv`) and the density (1.03 g/mL) are shown, not
+   typed. Every segment with an S value is included by default; segments without one (e.g.
+   gallbladder) are left out. Uncheck a segment to exclude it, or change its S table entry
+   (left and right kidney may both map to `kidneys`).
+4. **CT acquisitions**: the first row is filled from the CT volume (z range, per-slice mA
+   from DICOM tag 0018,1151 and CTDIvol if the scanner writes tag 0018,9345). Type the CTDIvol
+   from the Dose Report when the cell is highlighted. Add one row per other acquisition
+   (not per reconstruction); acquisitions that do not overlap the uterus are reported and
+   not summed.
+
+*Advanced*: custom S table, self-dose mass correction on/off, 32 or 16 cm CTDI phantom.
+
+Results: summary, two table nodes (PET and CT), **Export CSV** and **Export PDF report**
+(inputs, both components, the central uterus slice with the body outline used for Dw,
+limitations and references). See [docs/example_report.pdf](docs/example_report.pdf).
 
 ### Method
 
@@ -74,6 +78,19 @@ and by the module self-test.
   conceptus.
 
 This software is for research and education. It is not a medical device.
+
+## Data sources and licensing
+
+| File | Content | Source |
+|---|---|---|
+| `s_factors/F-18.csv` | S(uterus ← source) for 18F | OpenDose, ICRP 110 adult female (Chauvin et al., J Nucl Med 2020;61:1514) |
+| `radionuclides.csv` | physical half-lives | ICRP Publication 107 |
+| `phantom_icrp110_af.csv` | organ masses | OpenDose phantom (uterus), ICRP 89 reference adult female (others) |
+
+The S values are a handful of numerical values taken from the OpenDose database and are
+redistributed with attribution. Please cite OpenDose when you publish results.
+If the OpenDose terms of use require otherwise, the table can be removed and users can
+download it from opendose.org and load it under *Advanced*.
 
 ## Tests
 
