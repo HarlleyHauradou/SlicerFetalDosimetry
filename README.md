@@ -26,8 +26,10 @@ The panel follows four numbered steps, then **Compute fetal dose**.
    `Resources/Data/s_factors/<radionuclide>.csv`. Only **F-18** ships with S values; for
    other radionuclides choose a table under *Advanced*.
    **Uptake time Δt** (injection → PET reference time) is read from the PET header
-   (Radiopharmaceutical Start Time/DateTime, Series Time, Decay Correction); 60 min when it
-   is not found, always editable. With *Back-correct to injection* the activity is taken back
+   (Radiopharmaceutical Start Time/DateTime, Series Time, Decay Correction). When the scan time
+   was removed (anonymised data), the scan start is estimated from the image creation times
+   minus each bed's frame reference time and duration. 60 min when nothing is found; always
+   editable. With *Back-correct to injection* the activity is taken back
    to the injection time, A₀ = A·e^{λΔt}, before integrating (Ã = A₀/λ).
 3. **Target and source organs**: the uterus segment is picked automatically. Its phantom mass
    (ICRP 110 adult female, `phantom_icrp110_af.csv`) and the density (1.03 g/mL) are shown, not

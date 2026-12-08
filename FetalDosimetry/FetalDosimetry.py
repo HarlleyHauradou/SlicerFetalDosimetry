@@ -521,8 +521,10 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         t = self.petTiming
         parts = []
         if t and t.get("injection_time"):
-            parts.append(f"DICOM: injection {t['injection_time']}, scan {t['reference_time']}, "
-                         f"decay correction {t['decay_correction'] or '?'}")
+            parts.append(f"DICOM: injection {t['injection_time']}, scan start "
+                         f"{t['reference_time'] or '?'}"
+                         + (f" (from {t['source']})" if t.get("source") else "")
+                         + f", decay correction {t['decay_correction'] or '?'}")
             if t.get("injected_mbq"):
                 parts.append(f"injected {t['injected_mbq']:.0f} MBq")
             if t["decay_correction"] == "ADMIN":
@@ -530,6 +532,8 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         else:
             parts.append(f"No injection time in the PET header: default {DEFAULT_UPTAKE_MIN:g} min, "
                          "edit if needed")
+        if t and t.get("injection_time") and t.get("uptake_min") is None:
+            parts.append(f"no scan time found: default {DEFAULT_UPTAKE_MIN:g} min, edit if needed")
         if self.uptakeCheck.checked:
             factor = mird.uptake_correction_factor(self.uptakeSpin.value, self.halfLifeMin())
             parts.append(f"factor e^(λΔt) = {factor:.3f}")

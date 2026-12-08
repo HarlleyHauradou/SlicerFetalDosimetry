@@ -136,11 +136,11 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
         if petVolumeNode is None or slicer.dicomDatabase is None:
             return None
         uids = (petVolumeNode.GetAttribute("DICOM.instanceUIDs") or "").split()
-        path = slicer.dicomDatabase.fileForInstance(uids[0]) if uids else None
-        if not path:
+        paths = [p for p in (slicer.dicomDatabase.fileForInstance(u) for u in uids) if p]
+        if not paths:
             return None
         try:
-            return dicom_ma.read_pet_timing(path)
+            return dicom_ma.read_pet_timing(paths)
         except Exception:
             return None
 

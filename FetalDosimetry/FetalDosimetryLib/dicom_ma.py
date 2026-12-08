@@ -75,17 +75,43 @@ def _dicom_datetime_s(date, time):
     return t
 
 
-def read_pet_timing(path):
-    """Injection and reference times of a PET file.
+def estimate_series_start_s(datasets):
+    """Fallback for anonymised PET without Series/Acquisition Time.
+
+    Scanners that reconstruct bed by bed during the acquisition (e.g. GE) write each image
+    shortly after its bed ends, so for every file
+        series start <= InstanceCreationDateTime - (FrameReferenceTime + ActualFrameDuration).
+    The smallest value over all files is the tightest estimate (an upper bound: the true start
+    is earlier by the reconstruction delay). Returns seconds on the _dicom_datetime_s scale.
+    """
+    best = None
+    for ds in datasets:
+        created = _dicom_datetime_s(getattr(ds, "InstanceCreationDate", ""),
+                                    getattr(ds, "InstanceCreationTime", ""))
+        ref = getattr(ds, "FrameReferenceTime", None)
+        dur = getattr(ds, "ActualFrameDuration", None)
+        if created is None or ref in (None, "") or dur in (None, ""):
+            continue
+        start = created - (float(ref) + float(dur)) / 1000.0
+        best = start if best is None else min(best, start)
+    return best
+
+
+def read_pet_timing(paths):
+    """Injection and reference times of a PET series (one path or a list of paths).
 
     Returns dict: uptake_min (injection -> time the pixel values refer to, or None),
     decay_correction ('START', 'ADMIN', 'NONE' or ''), injection_time, reference_time
-    ('HH:MM:SS' strings), injected_mbq (or None), radionuclide (code meaning, or '').
+    ('HH:MM:SS' strings), injected_mbq (or None), radionuclide (code meaning, or ''),
+    source ('series time', 'acquisition time', 'image creation times (estimate)' or '').
     """
     import pydicom
-    ds = pydicom.dcmread(path, stop_before_pixels=True)
+    if isinstance(paths, str):
+        paths = [paths]
+    ds = pydicom.dcmread(paths[0], stop_before_pixels=True)
     out = {"uptake_min": None, "decay_correction": str(getattr(ds, "DecayCorrection", "")).upper(),
-           "injection_time": "", "reference_time": "", "injected_mbq": None, "radionuclide": ""}
+           "injection_time": "", "reference_time": "", "injected_mbq": None, "radionuclide": "",
+           "source": ""}
     seq = getattr(ds, "RadiopharmaceuticalInformationSequence", None)
     if not seq:
         return out
@@ -97,15 +123,29 @@ def read_pet_timing(path):
     if code:
         out["radionuclide"] = str(getattr(code[0], "CodeMeaning", ""))
 
+    date = (getattr(ds, "SeriesDate", "") or getattr(ds, "AcquisitionDate", "")
+            or getattr(ds, "InstanceCreationDate", ""))
     start_dt = str(getattr(info, "RadiopharmaceuticalStartDateTime", "") or "")
     if len(start_dt) >= 12:
         inj = _dicom_datetime_s(start_dt[:8], start_dt[8:])
         inj_tm = start_dt[8:]
     else:
         inj_tm = str(getattr(info, "RadiopharmaceuticalStartTime", "") or "")
-        inj = _dicom_datetime_s(getattr(ds, "SeriesDate", ""), inj_tm)
-    ref_tm = str(getattr(ds, "SeriesTime", "") or getattr(ds, "AcquisitionTime", "") or "")
-    ref = _dicom_datetime_s(getattr(ds, "SeriesDate", ""), ref_tm)
+        inj = _dicom_datetime_s(date, inj_tm)
+
+    ref, ref_tm = None, ""
+    for keyword, label in (("SeriesTime", "series time"), ("AcquisitionTime", "acquisition time")):
+        tm = str(getattr(ds, keyword, "") or "").strip()
+        if tm:
+            ref, ref_tm, out["source"] = _dicom_datetime_s(date, tm), tm, label
+            break
+    if ref is None and out["decay_correction"] != "ADMIN":
+        others = [pydicom.dcmread(p, stop_before_pixels=True) for p in paths[1:]]
+        ref = estimate_series_start_s([ds] + others)
+        if ref is not None:
+            secs = ref % 86400.0
+            ref_tm = f"{int(secs // 3600):02d}{int(secs % 3600 // 60):02d}{int(secs % 60):02d}"
+            out["source"] = "image creation times (estimate, upper bound)"
 
     def fmt(tm):
         tm = tm.strip()
@@ -114,6 +154,7 @@ def read_pet_timing(path):
     out["injection_time"], out["reference_time"] = fmt(inj_tm), fmt(ref_tm)
     if out["decay_correction"] == "ADMIN":
         out["uptake_min"] = 0.0          # values already decay-corrected to injection
+        out["source"] = "decay correction ADMIN"
     elif inj is not None and ref is not None:
         dt = ref - inj
         if dt < 0 and len(start_dt) < 12:
