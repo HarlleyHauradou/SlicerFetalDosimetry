@@ -14,6 +14,7 @@ set(MODULE_PYTHON_SCRIPTS
 
 set(MODULE_PYTHON_RESOURCES
   Resources/Icons/${MODULE_NAME}.png
+  Resources/Icons/FetalPhantom.png
   Resources/Data/s_factors/F-18.csv
   Resources/Data/radionuclides.csv
   Resources/Data/phantom_icrp110_af.csv

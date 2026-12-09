@@ -17,6 +17,7 @@ Workflow shown in the panel:
 """
 import datetime
 import importlib
+import json
 import os
 
 import ctk
@@ -60,6 +61,37 @@ Developed as part of the Diplomatura en Física Médica Clínica (Medicina Nucle
 S values from OpenDose (Chauvin et al., J Nucl Med 2020). Half-lives from ICRP 107.
 SSDE method from AAPM Reports 204 and 220.
 """
+        # the synthetic test phantom appears in the Sample Data module
+        slicer.app.connect("startupCompleted()", registerSampleData)
+
+
+# ----------------------------------------------------------------------------
+SAMPLE_DATA_URL = ("https://raw.githubusercontent.com/HarlleyHauradou/SlicerFetalDosimetry/main/"
+                   "FetalDosimetry/Resources/TestData/")
+SAMPLE_DATA_FILES = (
+    # file name, node name, load type, SHA256
+    ("FetalPhantom_PET.nrrd", "FetalPhantom PET (Bq/mL)", "VolumeFile", "c0ede36a9acd3a6700b9938aebf865763e8fd7933f261fbd4f9ad228ed733ad1"),
+    ("FetalPhantom_CT.nrrd", "FetalPhantom CT (HU)", "VolumeFile", "85775fd08543f3ed9ba018d3d3fc64036905a4bda1eff5c0c7c46a7442f994e5"),
+    ("FetalPhantom.seg.nrrd", "FetalPhantom segmentation", "SegmentationFile", "7603113d5d1749706f6fb4ce1500b11c64dda17887b7ca1a7a54bcb35708afd8"),
+)
+
+
+def registerSampleData():
+    """Synthetic PET (Bq/mL), CT (HU) and segmentation (uterus, urinary bladder, gallbladder)
+    in Sample Data, category 'Fetal Dosimetry'. Files are downloaded from the repository and
+    checked against their SHA256."""
+    import SampleData
+    iconsPath = os.path.join(os.path.dirname(__file__), "Resources", "Icons")
+    SampleData.SampleDataLogic.registerCustomSampleDataSource(
+        category="Fetal Dosimetry",
+        sampleName="FetalPhantom",
+        thumbnailFileName=os.path.join(iconsPath, "FetalPhantom.png"),
+        uris=[SAMPLE_DATA_URL + f[0] for f in SAMPLE_DATA_FILES],
+        fileNames=[f[0] for f in SAMPLE_DATA_FILES],
+        nodeNames=[f[1] for f in SAMPLE_DATA_FILES],
+        loadFileType=[f[2] for f in SAMPLE_DATA_FILES],
+        checksums=["SHA256:" + f[3] for f in SAMPLE_DATA_FILES],
+    )
 
 
 # ----------------------------------------------------------------------------
@@ -76,6 +108,13 @@ def _nodeSelector(nodeTypes, tooltip, noneEnabled=False):
     return w
 
 
+def _num(text):
+    try:
+        return float(str(text).replace(",", "."))
+    except ValueError:
+        return 0.0
+
+
 def _section(layout, title, collapsed=False):
     box = ctk.ctkCollapsibleButton()
     box.text = title
@@ -87,7 +126,6 @@ def _section(layout, title, collapsed=False):
 def _hint(text):
     label = qt.QLabel(text)
     label.wordWrap = True
-    label.setStyleSheet("color: palette(mid);")
     return label
 
 
@@ -106,6 +144,11 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.petTiming = None
         self.manualSources = {}        # segment ID -> S entry, added with 'Add segment'
         self._autoCtNode = None        # CT volume that filled the first acquisition row
+        self._parameterNode = None
+        self._updatingGUI = False      # True while the GUI is filled from the parameter node
+        self._savedSources = {}        # source choices restored from the parameter node
+        self._savedTarget = None
+        self._sceneBusy = False        # between Start/End of a scene close or import
 
     # ------------------------------------------------------------------ setup
     def setup(self):
@@ -134,8 +177,7 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         form = qt.QFormLayout(box)
         self.nuclideCombo = qt.QComboBox()
         self.nuclideCombo.addItems(list(self.radionuclides))
-        self.nuclideCombo.setCurrentText(
-            qt.QSettings().value("FetalDosimetry/Radionuclide", "F-18"))
+        self.nuclideCombo.setCurrentText("F-18")
         form.addRow("Radionuclide:", self.nuclideCombo)
         self.halfLifeLabel = qt.QLabel()
         form.addRow("Physical half-life:", self.halfLifeLabel)
@@ -236,7 +278,7 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
         # ---------------- compute and results
         self.computeButton = qt.QPushButton("Compute fetal dose")
-        self.computeButton.setStyleSheet("font-weight: bold; padding: 6px;")
+        self.computeButton.toolTip = "Compute the PET (MIRD) and CT (SSDE) components."
         self.layout.addWidget(self.computeButton)
 
         box = _section(self.layout, "Results", collapsed=True)
@@ -244,11 +286,12 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         rl = qt.QVBoxLayout(box)
         rl.setSpacing(6)
 
-        # totals: one card per number
-        cards = qt.QHBoxLayout()
+        # totals: one column per number (standard labels, no custom colours)
+        cards = qt.QGridLayout()
         self.totalCard, self.petCard, self.ctCard, self.shareCard = (
-            self._card(cards, title, main) for title, main in
-            (("Fetal dose", True), ("PET (MIRD)", False), ("CT (SSDE)", False), ("CT share", False)))
+            self._card(cards, col, title, main) for col, (title, main) in
+            enumerate((("Fetal dose", True), ("PET (MIRD)", False), ("CT (SSDE)", False),
+                       ("CT share", False))))
         rl.addLayout(cards)
         self.warnLabel = qt.QLabel()
         self.warnLabel.wordWrap = True
@@ -319,9 +362,29 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.exportCsvButton.connect("clicked()", self.onExportCsv)
         self.exportPdfButton.connect("clicked()", self.onExportPdf)
 
+        save = lambda *args: self.updateParameterNodeFromGUI()
+        for selector in (self.petSelector, self.ctSelector, self.segSelector):
+            selector.connect("currentNodeChanged(vtkMRMLNode*)", save)
+        self.nuclideCombo.connect("currentTextChanged(QString)", save)
+        self.uptakeSpin.connect("valueChanged(double)", save)
+        self.uptakeCheck.connect("toggled(bool)", save)
+        self.customSPath.connect("currentPathChanged(QString)", save)
+        self.correctSelf.connect("toggled(bool)", save)
+        self.phantomCombo.connect("currentIndexChanged(int)", save)
+        self.targetCombo.connect("currentIndexChanged(int)", save)
+        self.sourceTable.connect("itemChanged(QTableWidgetItem*)", save)
+        self.seriesTable.connect("itemChanged(QTableWidgetItem*)", save)
+
+        # scene close / load: follow the parameter node of the current scene
+        self.addObserver(slicer.mrmlScene, slicer.mrmlScene.StartCloseEvent, self.onSceneStartClose)
+        self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndCloseEvent, self.onSceneEndClose)
+        self.addObserver(slicer.mrmlScene, slicer.mrmlScene.StartImportEvent, self.onSceneStartImport)
+        self.addObserver(slicer.mrmlScene, slicer.mrmlScene.NodeAddedEvent, self.onNodeAdded)
+        self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndImportEvent, self.onSceneEndImport)
+
         self.onRadionuclideChanged(self.nuclideCombo.currentText)
+        self.initializeParameterNode()
         self.autoSelectVolumes()
-        self.updateUptake()
         self.onSegmentationChanged(self.segSelector.currentNode())
         self.onCtChanged(self.ctSelector.currentNode())
 
@@ -329,28 +392,165 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.removeObservers()
 
     def enter(self):
+        self.initializeParameterNode()
         self.autoSelectVolumes()
         self.refreshSegments()
         self.fillFirstAcquisition()
 
+    # ---------------------------------------------------------- parameter node
+    def onSceneStartClose(self, caller, event):
+        self._sceneBusy = True
+        self._parameterNode = None
+
+    def onSceneEndClose(self, caller, event):
+        self._sceneBusy = False
+        if self.parent.isEntered:
+            self.initializeParameterNode()
+
+    _ROLES = ("PET", "CT", "Segmentation", "CTSeriesVolume")
+
+    def onSceneStartImport(self, caller, event):
+        """A scene file is being loaded. Slicer copies its values into this module's (singleton)
+        parameter node only if the node is empty, so keep a copy of the current values and empty
+        the node; onSceneEndImport puts the copy back if the file brought none."""
+        self._sceneBusy = True
+        node = self.logic.getParameterNode()
+        self._stash = ({k: node.GetParameter(k) for k in node.GetParameterNames()},
+                       {r: [node.GetNthNodeReferenceID(r, n)
+                            for n in range(node.GetNumberOfNodeReferences(r))] for r in self._ROLES})
+        for name in list(node.GetParameterNames()):
+            node.UnsetParameter(name)
+        for role in self._ROLES:
+            node.RemoveNodeReferenceIDs(role)
+
+    def onSceneEndImport(self, caller, event):
+        self._sceneBusy = False
+        node = self.logic.getParameterNode()
+        stash, self._stash = getattr(self, "_stash", None), None
+        if stash is not None and not list(node.GetParameterNames()):
+            params, refs = stash                        # the file had no Fetal Dosimetry state
+            for k, v in params.items():
+                node.SetParameter(k, v)
+            for role, ids in refs.items():
+                for n, nodeId in enumerate(ids):
+                    if nodeId and slicer.mrmlScene.GetNodeByID(nodeId):
+                        node.SetNthNodeReferenceID(role, n, nodeId)
+        self.initializeParameterNode()
+
+    def initializeParameterNode(self):
+        # Defaults are applied when reading, never written here: Slicer restores a saved scene's
+        # values into this (singleton) node only while the node is still empty.
+        self._parameterNode = self.logic.getParameterNode()
+        self.updateGUIFromParameterNode()
+
+    def updateGUIFromParameterNode(self):
+        """Fill the panel from the parameter node (scene load, module enter)."""
+        p = self._parameterNode
+        if p is None:
+            return
+        self._updatingGUI = True
+        try:
+            for selector, role in ((self.petSelector, "PET"), (self.ctSelector, "CT"),
+                                   (self.segSelector, "Segmentation")):
+                node = p.GetNodeReference(role)
+                if node is not None:
+                    selector.setCurrentNode(node)
+            self.nuclideCombo.setCurrentText(p.GetParameter("Radionuclide") or "F-18")
+            self.customSPath.currentPath = p.GetParameter("CustomSTable")
+            self.uptakeCheck.checked = p.GetParameter("UptakeCorrection") != "false"
+            self.correctSelf.checked = p.GetParameter("SelfDoseCorrection") != "false"
+            self.phantomCombo.currentIndex = 1 if p.GetParameter("CTDIPhantom") == "16" else 0
+            self.manualSources = json.loads(p.GetParameter("ManualSources") or "{}")
+            self._savedSources = {k: tuple(v) for k, v in
+                                  json.loads(p.GetParameter("Sources") or "{}").items()}
+            self._savedTarget = p.GetParameter("TargetSegmentID") or None
+            self.sourceTable.setRowCount(0)       # rebuilt from the saved choices
+            self.targetCombo.clear()
+            self.refreshSegments()
+            uptake = p.GetParameter("UptakeMin")
+            self.uptakeSpin.value = float(uptake) if uptake else DEFAULT_UPTAKE_MIN
+            rows = json.loads(p.GetParameter("CTSeries") or "[]")
+            self.seriesTable.setRowCount(0)
+            for n, (name, ctdi, z0, z1) in enumerate(rows):
+                self.addSeriesRow(name, _num(ctdi), _num(z0), _num(z1),
+                                  p.GetNthNodeReference("CTSeriesVolume", n))
+            self._autoCtNode = None
+            self.updateUptakeLabel()
+        finally:
+            self._updatingGUI = False
+
+    def updateParameterNodeFromGUI(self):
+        """Store the panel's choices in the parameter node (saved with the scene)."""
+        p = self._parameterNode
+        if p is None or self._updatingGUI:
+            return
+        scene = slicer.mrmlScene
+        if (self._sceneBusy or scene.IsImporting() or scene.IsClosing()
+                or scene.IsBatchProcessing()):
+            return      # nodes being added, read or removed: the GUI does not reflect the scene yet
+        wasModifying = p.StartModify()
+        try:
+            for selector, role in ((self.petSelector, "PET"), (self.ctSelector, "CT"),
+                                   (self.segSelector, "Segmentation")):
+                node = selector.currentNode()
+                p.SetNodeReferenceID(role, node.GetID() if node else None)
+            p.SetParameter("Radionuclide", self.nuclideCombo.currentText)
+            p.SetParameter("UptakeMin", f"{self.uptakeSpin.value:g}")
+            p.SetParameter("UptakeCorrection", "true" if self.uptakeCheck.checked else "false")
+            p.SetParameter("CustomSTable", self.customSPath.currentPath or "")
+            p.SetParameter("SelfDoseCorrection", "true" if self.correctSelf.checked else "false")
+            p.SetParameter("CTDIPhantom", "16" if self.phantomCombo.currentIndex == 1 else "32")
+            p.SetParameter("TargetSegmentID", self.targetCombo.currentData or "")
+            sources = {}
+            for r in range(self.sourceTable.rowCount):
+                item = self.sourceTable.item(r, SRC_SEGMENT)
+                combo = self.sourceTable.cellWidget(r, SRC_ENTRY)
+                if item is not None and combo is not None:
+                    sources[item.data(qt.Qt.UserRole)] = [item.checkState() == qt.Qt.Checked,
+                                                          combo.currentText]
+            p.SetParameter("Sources", json.dumps(sources))
+            p.SetParameter("ManualSources", json.dumps(self.manualSources))
+            rows, t = [], self.seriesTable
+            p.RemoveNodeReferenceIDs("CTSeriesVolume")
+            for r in range(t.rowCount):
+                cells = [t.item(r, c).text() if t.item(r, c) else ""
+                         for c in (COL_NAME, COL_CTDI, COL_ZSTART, COL_ZEND)]
+                rows.append(cells)
+                sel = t.cellWidget(r, COL_MA)
+                node = sel.currentNode() if sel else None
+                p.SetNthNodeReferenceID("CTSeriesVolume", r, node.GetID() if node else None)
+            p.SetParameter("CTSeries", json.dumps(rows))
+        finally:
+            p.EndModify(wasModifying)
+
     def autoSelectVolumes(self):
-        """Pick the PET (PT, BQML) and CT volumes by DICOM modality when the current choice is
-        empty or of the wrong modality. Volumes not loaded from DICOM are left alone."""
-        for selector, modality, units in ((self.petSelector, "PT", "BQML"),
-                                          (self.ctSelector, "CT", None)):
-            node = selector.currentNode()
-            current = self.logic.modality(node) if node else None
-            okUnits = units is None or (node is not None and
-                                        (self.logic.petUnits(node) or "").upper() == units)
-            if node is not None and (current is None or (current == modality and okUnits)):
-                continue
-            found = self.logic.findVolume(modality, units)
-            if found is not None:
-                selector.setCurrentNode(found)
+        """Put a PET in the PET field and a CT in the CT field. A field is changed only when it is
+        empty, holds a volume of the other kind (DICOM modality, or values for NRRD/NIfTI), or
+        when both fields hold the same volume; a correct manual choice is never overridden."""
+        if self._sceneBusy or not hasattr(self, "petSelector"):
+            return
+        try:
+            for selector, kind, units, other in ((self.petSelector, "PT", "BQML", self.ctSelector),
+                                                 (self.ctSelector, "CT", None, self.petSelector)):
+                node = selector.currentNode()
+                same = node is not None and node is other.currentNode()
+                current = self.logic.volumeKind(node)
+                okUnits = (units is None or node is None or not self.logic.modality(node)
+                           or (self.logic.petUnits(node) or "").upper() == units)
+                if node is not None and not same and current in (kind, None) and okUnits:
+                    continue
+                found = self.logic.findVolume(kind, units)
+                if found is not None and found is not node:
+                    selector.setCurrentNode(found)
+        except ValueError:
+            pass                    # panel already destroyed (application closing)
+
+    def onNodeAdded(self, caller, event):
+        # deferred: a volume is added before its image data is read
+        qt.QTimer.singleShot(0, self.autoSelectVolumes)
 
     # ------------------------------------------------------ radiopharmaceutical
     def onRadionuclideChanged(self, name):
-        qt.QSettings().setValue("FetalDosimetry/Radionuclide", name)
         minutes = self.radionuclides.get(name)
         if minutes is None:
             self.halfLifeLabel.text = "-"
@@ -427,7 +627,9 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             item = self.sourceTable.item(r, SRC_SEGMENT)
             previous[item.data(qt.Qt.UserRole)] = (item.checkState() == qt.Qt.Checked,
                                                    self.sourceTable.cellWidget(r, SRC_ENTRY).currentText)
-        previousTarget = self.targetCombo.currentData
+        if not previous and self._savedSources:
+            previous = dict(self._savedSources)     # restored from the parameter node
+        previousTarget = self.targetCombo.currentData or self._savedTarget
         self.targetCombo.blockSignals(True)
         self.targetCombo.clear()
         self.sourceTable.setRowCount(0)
@@ -463,6 +665,8 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             combo.setCurrentText(entry)
             combo.connect("currentTextChanged(QString)",
                           lambda text, c=combo: self.onEntryChanged(c, text))
+            combo.connect("currentTextChanged(QString)",
+                          lambda text: self.updateParameterNodeFromGUI())
             self.sourceTable.setCellWidget(r, SRC_ENTRY, combo)
             massItem = qt.QTableWidgetItem(self._massText(entry))
             massItem.setFlags(qt.Qt.ItemIsEnabled)
@@ -476,6 +680,7 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.addSourceButton.enabled = self.otherSegCombo.count > 0 and bool(choices)
         self._fitSourceTable()
         self.updateTargetInfo()
+        self.updateParameterNodeFromGUI()
 
     def _fitSourceTable(self):
         """Grow the table to show every row (no scrolling inside the panel)."""
@@ -540,6 +745,8 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         if not hasattr(self, "uptakeSpin"):
             return
         self.petTiming = self.logic.petTiming(self.petSelector.currentNode())
+        if self._updatingGUI:
+            return                  # the saved Δt is restored from the parameter node
         t = self.petTiming
         found = t is not None and t.get("uptake_min") is not None
         self.uptakeSpin.value = t["uptake_min"] if found else DEFAULT_UPTAKE_MIN
@@ -597,14 +804,22 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def fillFirstAcquisition(self):
         """Fill the first acquisition row from the CT volume (replaced if it was auto-filled)."""
-        node = self.ctSelector.currentNode()
+        try:
+            node = self.ctSelector.currentNode()
+        except ValueError:
+            return                  # panel already destroyed (application closing)
         if node is None or node.GetImageData() is None:
             return
         t = self.seriesTable
+        try:
+            firstMa = t.cellWidget(0, COL_MA).currentNode() if t.rowCount == 1 else None
+        except (ValueError, AttributeError):
+            firstMa = None          # row widget already deleted (table being rebuilt)
         replace = (t.rowCount == 1 and self._autoCtNode is not None
-                   and t.cellWidget(0, COL_MA).currentNode() is self._autoCtNode
-                   and self._autoCtNode is not node)
+                   and firstMa is self._autoCtNode and self._autoCtNode is not node)
         if not (t.rowCount == 0 or replace):
+            return
+        if self._updatingGUI:
             return
         if replace:
             t.removeRow(0)
@@ -628,8 +843,11 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         sel.setCurrentNode(maNode)
         sel.connect("currentNodeChanged(vtkMRMLNode*)",
                     lambda node, s=sel: self.onSeriesVolumeChanged(s, node))
+        sel.connect("currentNodeChanged(vtkMRMLNode*)",
+                    lambda node: self.updateParameterNodeFromGUI())
         t.setCellWidget(row, COL_MA, sel)
         self._flagCtdi(row)
+        self.updateParameterNodeFromGUI()
 
     def _onSeriesItemChanged(self, item):
         if item.column() == COL_CTDI:
@@ -669,6 +887,7 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         rows = sorted({i.row() for i in self.seriesTable.selectedIndexes()}, reverse=True)
         for r in rows:
             self.seriesTable.removeRow(r)
+        self.updateParameterNodeFromGUI()
 
     def ctSeries(self):
         out = []
@@ -730,28 +949,25 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     # ------------------------------------------------------------ results panel
     @staticmethod
-    def _card(layout, title, main):
-        frame = qt.QFrame()
-        frame.setFrameShape(qt.QFrame.StyledPanel)
-        frame.setStyleSheet("QFrame { background: %s; border-radius: 4px; }"
-                            % ("#125e6e" if main else "palette(alternate-base)"))
-        v = qt.QVBoxLayout(frame)
-        v.setContentsMargins(8, 4, 8, 4)
-        v.setSpacing(0)
-        t = qt.QLabel(title.upper())
-        t.setStyleSheet("font-size: 8pt;" + (" color: white;" if main else ""))
+    def _card(grid, col, title, main):
+        """Caption over a value; the fetal dose in a larger bold font (no style sheet)."""
+        caption = qt.QLabel(title)
         value = qt.QLabel("–")
-        value.setStyleSheet("font-weight: bold; font-size: %s;" % ("15pt; color: white" if main
-                                                                    else "11pt"))
-        v.addWidget(t)
-        v.addWidget(value)
-        layout.addWidget(frame, 3 if main else 2)
+        font = qt.QFont(value.font)
+        font.setBold(True)
+        font.setPointSizeF(font.pointSizeF() * (1.6 if main else 1.2))
+        value.setFont(font)
+        value.setTextInteractionFlags(qt.Qt.TextSelectableByMouse)
+        grid.addWidget(caption, 0, col)
+        grid.addWidget(value, 1, col)
         return value
 
     @staticmethod
     def _subtitle(text):
         label = qt.QLabel(text)
-        label.setStyleSheet("font-weight: bold; margin-top: 4px;")
+        font = qt.QFont(label.font)
+        font.setBold(True)
+        label.setFont(font)
         return label
 
     @staticmethod

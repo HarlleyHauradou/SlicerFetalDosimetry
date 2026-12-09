@@ -86,6 +86,34 @@ class CtResult:
 
 class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
 
+    # ------------------------------------------------------ parameter node
+    # The panel's choices live in the module's parameter node, saved with the scene:
+    #   node references  PET, CT, Segmentation, CTSeriesVolume (n-th = n-th acquisition row)
+    #   parameters       Radionuclide, UptakeMin, UptakeCorrection, CustomSTable,
+    #                    SelfDoseCorrection, CTDIPhantom, TargetSegmentID,
+    #                    Sources (JSON {segment ID: [included, S entry]}),
+    #                    ManualSources (JSON {segment ID: S entry}),
+    #                    CTSeries (JSON [[name, CTDIvol, z start, z end], ...])
+    DEFAULT_PARAMETERS = {
+        "Radionuclide": "F-18",
+        "UptakeMin": "60",
+        "UptakeCorrection": "true",
+        "CustomSTable": "",
+        "SelfDoseCorrection": "true",
+        "CTDIPhantom": "32",
+        "TargetSegmentID": "",
+        "Sources": "{}",
+        "ManualSources": "{}",
+        "CTSeries": "[]",
+    }
+
+    def setDefaultParameters(self, parameterNode):
+        """Not called by the widget (it reads with these defaults instead, so that a saved scene
+        can still be restored into an empty node); kept for scripting."""
+        for key, value in self.DEFAULT_PARAMETERS.items():
+            if not parameterNode.GetParameter(key):
+                parameterNode.SetParameter(key, value)
+
     # ---------------------------------------------------------------- helpers
     @staticmethod
     def segmentNames(segmentationNode):
@@ -317,12 +345,32 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
             problems.append("The same volume is selected as PET and CT.")
         return problems
 
-    def findVolume(self, modality, units=None):
-        """First scalar volume loaded from DICOM with this modality (and PET units)."""
+    def volumeKind(self, node):
+        """'PT' or 'CT' for a volume: from the DICOM modality when the volume was loaded from DICOM,
+        otherwise from its values (a CT in HU has air near -1000; a PET in Bq/mL is never
+        clearly negative). None when it cannot be told."""
+        if node is None or node.IsA("vtkMRMLLabelMapVolumeNode"):
+            return None
+        modality = self.modality(node)
+        if modality in ("PT", "CT"):
+            return modality
+        image = node.GetImageData()
+        if image is None or image.GetNumberOfPoints() == 0:
+            return None
+        low, high = image.GetScalarRange()
+        if low <= -500:
+            return "CT"
+        if low >= -1 and high > 0:
+            return "PT"
+        return None
+
+    def findVolume(self, modality, units=None, exclude=None):
+        """First scalar volume of this kind ('PT' or 'CT'; DICOM modality or values), PET units
+        checked only for DICOM volumes."""
         for node in slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode"):
-            if node.IsA("vtkMRMLLabelMapVolumeNode") or self.modality(node) != modality:
+            if node is exclude or self.volumeKind(node) != modality:
                 continue
-            if units and (self.petUnits(node) or "").upper() != units:
+            if units and self.modality(node) and (self.petUnits(node) or "").upper() != units:
                 continue
             return node
         return None
