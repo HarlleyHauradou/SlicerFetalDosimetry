@@ -126,9 +126,12 @@ later restores the panel as it was.
 
 The panel follows four numbered steps, then **Compute fetal dose**.
 
-1. **Images**: PET in activity concentration (**Bq/mL**, BQML series), CT in HU that covers the
-   uterus (e.g. the STANDARD reconstruction of the whole-body CT), and the segmentation
-   (Segment Editor or TotalSegmentator).
+1. **Images**: choose the **dose components**: *PET + CT* (default), *PET only* (internal dose)
+   or *CT only* (external dose, e.g. a CT without PET). Then the PET in activity concentration
+   (**Bq/mL**, BQML series), the CT in HU that covers the uterus (e.g. the STANDARD
+   reconstruction of the whole-body CT) and the segmentation (Segment Editor or
+   TotalSegmentator). Only the inputs the chosen components need are shown; with one component
+   the results, CSV and PDF are marked as a partial estimate.
 2. **Radiopharmaceutical**: choose the radionuclide. The half-life comes from
    `Resources/Data/radionuclides.csv` (ICRP 107) and the S table from
    `Resources/Data/s_factors/<radionuclide>.csv`. Only **F-18** ships with S values; for

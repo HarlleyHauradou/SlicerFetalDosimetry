@@ -160,20 +160,30 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         # ---------------- 1. images
         box = _section(self.layout, "1. Images")
         form = qt.QFormLayout(box)
+        self.componentsCombo = qt.QComboBox()
+        for text, key in (("PET + CT", "both"), ("PET only (internal dose, MIRD)", "pet"),
+                          ("CT only (external dose, SSDE)", "ct")):
+            self.componentsCombo.addItem(text, key)
+        self.componentsCombo.setToolTip("Which dose components to compute. With one component the "
+                                        "result is a partial estimate of the fetal dose.")
+        form.addRow("Dose components:", self.componentsCombo)
         self.petSelector = _nodeSelector(["vtkMRMLScalarVolumeNode"],
                                          "PET volume in activity concentration (Bq/mL, BQML units).")
-        form.addRow("PET (Bq/mL):", self.petSelector)
+        self.petLabel = qt.QLabel("PET (Bq/mL):")
+        form.addRow(self.petLabel, self.petSelector)
         self.ctSelector = _nodeSelector(["vtkMRMLScalarVolumeNode"],
                                         "CT volume in HU that covers the uterus. Used for the "
                                         "water-equivalent diameter and to fill the first CT "
                                         "acquisition (z range and per-slice mA from DICOM).")
-        form.addRow("CT (HU):", self.ctSelector)
+        self.ctLabel = qt.QLabel("CT (HU):")
+        form.addRow(self.ctLabel, self.ctSelector)
         self.segSelector = _nodeSelector(["vtkMRMLSegmentationNode"],
                                          "Segmentation with the uterus and the source organs.")
         form.addRow("Segmentation:", self.segSelector)
 
         # ---------------- 2. radiopharmaceutical
         box = _section(self.layout, "2. Radiopharmaceutical")
+        self.step2Box = box
         form = qt.QFormLayout(box)
         self.nuclideCombo = qt.QComboBox()
         self.nuclideCombo.addItems(list(self.radionuclides))
@@ -204,16 +214,24 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
         # ---------------- 3. target and sources
         box = _section(self.layout, "3. Target and source organs")
+        self.step3Box = box
         vl = qt.QVBoxLayout(box)
         form = qt.QFormLayout()
         vl.addLayout(form)
         self.targetCombo = qt.QComboBox()
         self.targetCombo.setToolTip("Segment used as fetal surrogate (target organ).")
         form.addRow("Target (uterus):", self.targetCombo)
+        self.petTargetWidget = qt.QWidget()         # PET-only part of step 3
+        vl.addWidget(self.petTargetWidget)
+        pvl = qt.QVBoxLayout(self.petTargetWidget)
+        pvl.setContentsMargins(0, 0, 0, 0)
+        form = qt.QFormLayout()
+        pvl.addLayout(form)
         self.targetMassLabel = qt.QLabel()
         form.addRow("Phantom target mass:", self.targetMassLabel)
         self.densityLabel = qt.QLabel(f"{mird.SOFT_TISSUE_DENSITY_G_ML:.2f} g/mL (soft tissue)")
         form.addRow("Target density:", self.densityLabel)
+        vl = pvl
         self.sourceTable = qt.QTableWidget(0, 3)
         self.sourceTable.setHorizontalHeaderLabels(
             ["Include segment", "S table entry", "Phantom mass (g)"])
@@ -238,6 +256,7 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
         # ---------------- 4. CT acquisitions
         box = _section(self.layout, "4. CT acquisitions (Dose Report)")
+        self.step4Box = box
         vl = qt.QVBoxLayout(box)
         self.seriesTable = qt.QTableWidget(0, 5)
         self.seriesTable.setHorizontalHeaderLabels(
@@ -362,7 +381,9 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.exportCsvButton.connect("clicked()", self.onExportCsv)
         self.exportPdfButton.connect("clicked()", self.onExportPdf)
 
+        self.componentsCombo.connect("currentIndexChanged(int)", lambda i: self.onComponentsChanged())
         save = lambda *args: self.updateParameterNodeFromGUI()
+        self.componentsCombo.connect("currentIndexChanged(int)", save)
         for selector in (self.petSelector, self.ctSelector, self.segSelector):
             selector.connect("currentNodeChanged(vtkMRMLNode*)", save)
         self.nuclideCombo.connect("currentTextChanged(QString)", save)
@@ -383,6 +404,7 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndImportEvent, self.onSceneEndImport)
 
         self.onRadionuclideChanged(self.nuclideCombo.currentText)
+        self.onComponentsChanged()
         self.initializeParameterNode()
         self.autoSelectVolumes()
         self.onSegmentationChanged(self.segSelector.currentNode())
@@ -396,6 +418,26 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.autoSelectVolumes()
         self.refreshSegments()
         self.fillFirstAcquisition()
+
+    # ---------------------------------------------------------- dose components
+    def components(self):
+        return self.componentsCombo.currentData or "both"
+
+    def usesPet(self):
+        return self.components() in ("both", "pet")
+
+    def usesCt(self):
+        return self.components() in ("both", "ct")
+
+    def onComponentsChanged(self):
+        """Show only the inputs the chosen components need."""
+        pet, ct = self.usesPet(), self.usesCt()
+        for widget in (self.petLabel, self.petSelector, self.step2Box, self.petTargetWidget):
+            widget.visible = pet
+        for widget in (self.ctLabel, self.ctSelector, self.step4Box):
+            widget.visible = ct
+        self.correctSelf.enabled = pet
+        self.phantomCombo.enabled = ct
 
     # ---------------------------------------------------------- parameter node
     def onSceneStartClose(self, caller, event):
@@ -455,6 +497,9 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 node = p.GetNodeReference(role)
                 if node is not None:
                     selector.setCurrentNode(node)
+            idx = self.componentsCombo.findData(p.GetParameter("Components") or "both")
+            self.componentsCombo.currentIndex = max(idx, 0)
+            self.onComponentsChanged()
             self.nuclideCombo.setCurrentText(p.GetParameter("Radionuclide") or "F-18")
             self.customSPath.currentPath = p.GetParameter("CustomSTable")
             self.uptakeCheck.checked = p.GetParameter("UptakeCorrection") != "false"
@@ -494,6 +539,7 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                                    (self.segSelector, "Segmentation")):
                 node = selector.currentNode()
                 p.SetNodeReferenceID(role, node.GetID() if node else None)
+            p.SetParameter("Components", self.components())
             p.SetParameter("Radionuclide", self.nuclideCombo.currentText)
             p.SetParameter("UptakeMin", f"{self.uptakeSpin.value:g}")
             p.SetParameter("UptakeCorrection", "true" if self.uptakeCheck.checked else "false")
@@ -902,47 +948,61 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     # --------------------------------------------------------------- compute
     def onCompute(self):
-        pet, ct, seg = (self.petSelector.currentNode(), self.ctSelector.currentNode(),
-                        self.segSelector.currentNode())
-        if not (pet and ct and seg):
-            slicer.util.errorDisplay("Step 1: select the PET volume, the CT volume and the "
-                                     "segmentation.")
+        usePet, useCt = self.usesPet(), self.usesCt()
+        pet = self.petSelector.currentNode() if usePet else None
+        ct = self.ctSelector.currentNode() if useCt else None
+        seg = self.segSelector.currentNode()
+        missing = [name for name, needed, node in (("PET volume", usePet, pet), ("CT volume", useCt, ct),
+                                                   ("segmentation", True, seg)) if needed and not node]
+        if missing:
+            slicer.util.errorDisplay("Step 1: select the " + ", ".join(missing) + ".")
             return
         problems = self.logic.checkInputs(pet, ct)
         if problems:
             slicer.util.errorDisplay("Step 1: " + " ".join(problems))
             return
-        if not self.sFactors:
-            slicer.util.errorDisplay("Step 2: no S table for this radionuclide. Choose one under "
-                                     "Advanced.")
-            return
         targetSegId = self.targetCombo.currentData
-        targetEntry = self.targetEntry()
-        if targetSegId is None or targetEntry is None:
-            slicer.util.errorDisplay("Step 3: choose the target segment and its S table entry.")
+        if targetSegId is None:
+            slicer.util.errorDisplay("Step 3: choose the target (uterus) segment.")
             return
-        phantomMass = self.phantomMasses.get(mird.normalize_name(targetEntry))
-        if phantomMass is None and self.correctSelf.checked:
-            slicer.util.errorDisplay(f"Step 3: no phantom mass for '{targetEntry}'.")
-            return
-        self.fillFirstAcquisition()
-        try:
-            series = self.ctSeries()
-        except ValueError:
-            slicer.util.errorDisplay("Step 4: CTDIvol and z must be numbers.")
-            return
-        if not series:
-            slicer.util.warningDisplay("Step 4: no CT acquisition entered, only the PET "
-                                       "component will contribute.")
+        targetEntry = phantomMass = None
+        if usePet:
+            if not self.sFactors:
+                slicer.util.errorDisplay("Step 2: no S table for this radionuclide. Choose one under "
+                                         "Advanced.")
+                return
+            targetEntry = self.targetEntry()
+            if targetEntry is None:
+                slicer.util.errorDisplay("Step 3: the target segment needs an S table entry.")
+                return
+            phantomMass = self.phantomMasses.get(mird.normalize_name(targetEntry))
+            if phantomMass is None and self.correctSelf.checked:
+                slicer.util.errorDisplay(f"Step 3: no phantom mass for '{targetEntry}'.")
+                return
+        series = []
+        if useCt:
+            self.fillFirstAcquisition()
+            try:
+                series = self.ctSeries()
+            except ValueError:
+                slicer.util.errorDisplay("Step 4: CTDIvol and z must be numbers.")
+                return
+            if not series:
+                slicer.util.warningDisplay("Step 4: no CT acquisition entered, the CT component "
+                                           "will be zero.")
         with slicer.util.tryWithErrorDisplay("Fetal dose computation failed.", waitCursor=True):
-            self.lastPet = self.logic.computePet(
-                seg, pet, self.sourceMap(), self.sFactors, targetEntry, self.halfLifeMin(),
-                phantomMass[0] if phantomMass else 1.0, mird.SOFT_TISSUE_DENSITY_G_ML,
-                self.correctSelf.checked, self.uptakeTimeMin())
-            phantomCm = 32 if self.phantomCombo.currentIndex == 0 else 16
-            self.lastCt = self.logic.computeCt(ct, seg, targetSegId, series, phantomCm, pet)
-            zero = [s.name for s in self.lastCt.series if s.covers and s.local.ctdivol_series <= 0]
-            petTable, ctTable = self.logic.writeTables(self.lastPet, self.lastCt)
+            self.lastPet = self.lastCt = None
+            if usePet:
+                self.lastPet = self.logic.computePet(
+                    seg, pet, self.sourceMap(), self.sFactors, targetEntry, self.halfLifeMin(),
+                    phantomMass[0] if phantomMass else 1.0, mird.SOFT_TISSUE_DENSITY_G_ML,
+                    self.correctSelf.checked, self.uptakeTimeMin())
+            if useCt:
+                phantomCm = 32 if self.phantomCombo.currentIndex == 0 else 16
+                self.lastCt = self.logic.computeCt(ct, seg, targetSegId, series, phantomCm, pet)
+            zero = ([s.name for s in self.lastCt.series if s.covers and s.local.ctdivol_series <= 0]
+                    if self.lastCt else [])
+            self.logic.writeTables(self.lastPet, self.lastCt)
             self.showSummary(zero)
             self.exportCsvButton.enabled = self.exportPdfButton.enabled = True
             self.resultsBox.collapsed = False
@@ -1007,43 +1067,58 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def showSummary(self, zeroCtdi=()):
         p, c = self.lastPet, self.lastCt
-        total = p.total_mgy + c.total_mgy
-        we = c.water_eq_central
+        petMgy = p.total_mgy if p else 0.0
+        ctMgy = c.total_mgy if c else 0.0
+        total = petMgy + ctMgy
         self.totalCard.text = f"{total:.2f} mGy"
-        self.petCard.text = f"{p.total_mgy:.2f} mGy"
-        self.ctCard.text = f"{c.total_mgy:.2f} mGy"
-        self.shareCard.text = f"{100 * c.total_mgy / total:.0f} %" if total else "–"
+        self.petCard.text = f"{petMgy:.2f} mGy" if p else "not computed"
+        self.ctCard.text = f"{ctMgy:.2f} mGy" if c else "not computed"
+        self.shareCard.text = f"{100 * ctMgy / total:.0f} %" if (p and c and total) else "–"
 
         d = self.details
-        d["Target"].text = (f"{p.target}, {p.target_volume_ml:.1f} mL ({p.target_mass_g:.1f} g)")
-        d["Uptake time"].text = (f"{p.uptake_time_min:.1f} min, factor ×{p.uptake_factor:.3f}"
-                                 if p.uptake_time_min else "not applied")
-        d["Uterus extent (S)"].text = f"{c.target_range[1]:.1f} to {c.target_range[0]:.1f} mm"
-        d["Central slice"].text = f"S = {c.central_s:.1f} mm"
-        d["Body area / mean HU"].text = f"{we.area_cm2:.1f} cm² / {we.mean_hu:.1f} HU"
-        d["Aw / Dw"].text = (f"{we.aw_cm2:.1f} cm² / {we.dw_cm:.2f} cm "
-                             f"(mean over uterus {c.dw_mean_cm:.2f} cm)")
-        d["f (CTDI phantom)"].text = f"{c.conversion_factor:.3f} ({c.phantom_cm} cm)"
+        for value in d.values():
+            value.text = "–"
+        if p:
+            d["Target"].text = f"{p.target}, {p.target_volume_ml:.1f} mL ({p.target_mass_g:.1f} g)"
+            d["Uptake time"].text = (f"{p.uptake_time_min:.1f} min, factor ×{p.uptake_factor:.3f}"
+                                     if p.uptake_time_min else "not applied")
+        if c:
+            we = c.water_eq_central
+            d["Uterus extent (S)"].text = f"{c.target_range[1]:.1f} to {c.target_range[0]:.1f} mm"
+            d["Central slice"].text = f"S = {c.central_s:.1f} mm"
+            d["Body area / mean HU"].text = f"{we.area_cm2:.1f} cm² / {we.mean_hu:.1f} HU"
+            d["Aw / Dw"].text = (f"{we.aw_cm2:.1f} cm² / {we.dw_cm:.2f} cm "
+                                 f"(mean over uterus {c.dw_mean_cm:.2f} cm)")
+            d["f (CTDI phantom)"].text = f"{c.conversion_factor:.3f} ({c.phantom_cm} cm)"
 
-        petRows = [[r.source + (" *" if r.self_dose else ""), f"{r.volume_ml:.1f}",
-                    f"{r.activity_injection_mbq:.3f}", f"{r.cumulated_mbq_s:,.0f}",
-                    f"{r.s_used:.3e}", f"{r.dose_mgy:.4f}"] for r in p.sources]
-        petRows.append(["Total", "", "", "", "", f"{p.total_mgy:.3f}"])
+        petRows = []
+        if p:
+            petRows = [[r.source + (" *" if r.self_dose else ""), f"{r.volume_ml:.1f}",
+                        f"{r.activity_injection_mbq:.3f}", f"{r.cumulated_mbq_s:,.0f}",
+                        f"{r.s_used:.3e}", f"{r.dose_mgy:.4f}"] for r in p.sources]
+            petRows.append(["Total", "", "", "", "", f"{p.total_mgy:.3f}"])
         self._fillResultTable(self.petResultTable, petRows)
         ctRows = []
-        for s in c.series:
-            loc = s.local
-            ctRows.append([s.name, "yes" if s.covers else "no",
-                           f"{loc.ctdivol_series:.2f}" if loc else "–",
-                           (f"{loc.ma_mean_target:.0f}/{loc.ma_mean_series:.0f}"
-                            if loc and loc.modulation_corrected else "n/a"),
-                           f"{loc.ctdivol_local:.2f}" if loc else "–",
-                           f"{s.ssde_mgy:.2f}" if s.covers else "–"])
-        ctRows.append(["Total", "", "", "", "", f"{c.total_mgy:.2f}"])
+        if c:
+            for s in c.series:
+                loc = s.local
+                ctRows.append([s.name, "yes" if s.covers else "no",
+                               f"{loc.ctdivol_series:.2f}" if loc else "–",
+                               (f"{loc.ma_mean_target:.0f}/{loc.ma_mean_series:.0f}"
+                                if loc and loc.modulation_corrected else "n/a"),
+                               f"{loc.ctdivol_local:.2f}" if loc else "–",
+                               f"{s.ssde_mgy:.2f}" if s.covers else "–"])
+            ctRows.append(["Total", "", "", "", "", f"{c.total_mgy:.2f}"])
         self._fillResultTable(self.ctResultTable, ctRows)
 
-        warn = list(c.warnings)
-        if p.missing_s:
+        warn = []
+        if not (p and c):
+            only, missing = ("PET", "CT (external)") if p else ("CT", "PET (internal)")
+            warn.append(f"Partial estimate: only the {only} component was computed; the {missing} "
+                        "dose is not included.")
+        if c:
+            warn.extend(c.warnings)
+        if p and p.missing_s:
             warn.append("Sources without S value, not included: " + ", ".join(p.missing_s))
         if zeroCtdi:
             warn.append("CTDIvol is zero for: " + ", ".join(zeroCtdi) + " (type it in step 4)")
@@ -1056,7 +1131,7 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         nuclide = self.nuclideCombo.currentText
         mass = self.phantomMasses.get(mird.normalize_name(self.targetEntry() or ""))
         sources = sorted({e for e in self.sourceMap().values()})
-        return {
+        meta = {
             "Date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
             "PET": self.logic.volumeLabel(self.petSelector.currentNode()),
             "CT": self.logic.volumeLabel(self.ctSelector.currentNode()),
@@ -1072,6 +1147,13 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                         f"{self.petTiming['reference_time']}" if self.petTiming and
                         self.petTiming.get("injection_time") else ""),
         }
+        if self.lastPet is None:            # CT only: no PET inputs in the report
+            for key in ("PET", "Radionuclide", "S values", "Source organs", "Phantom uterus mass"):
+                meta.pop(key, None)
+        if self.lastCt is None:             # PET only
+            for key in ("CT", "CTDI phantom"):
+                meta.pop(key, None)
+        return meta
 
     def onExportCsv(self):
         path = qt.QFileDialog.getSaveFileName(self.parent, "Export fetal dose results",
@@ -1199,5 +1281,16 @@ class FetalDosimetryTest(ScriptedLoadableModuleTest):
         lg.exportPdf(out + ".pdf", petRes, ctRes, {"Date": "test"})
         self.assertTrue(os.path.getsize(out + ".csv") > 0)
         self.assertTrue(os.path.getsize(out + ".pdf") > 0)
+
+        # one component only: tables, CSV and PDF
+        for petPart, ctPart, tag in ((petRes, None, "pet"), (None, ctRes, "ct")):
+            petTable, ctTable = lg.writeTables(petPart, ctPart)
+            self.assertEqual(petTable is None, petPart is None)
+            self.assertEqual(ctTable is None, ctPart is None)
+            lg.exportCsv(f"{out}_{tag}.csv", petPart, ctPart)
+            lg.exportPdf(f"{out}_{tag}.pdf", petPart, ctPart, {"Date": "test"})
+            self.assertTrue(os.path.getsize(f"{out}_{tag}.pdf") > 0)
+            with open(f"{out}_{tag}.csv", encoding="utf-8") as f:
+                self.assertIn("partial estimate", f.read())
         self.delayDisplay(f"Synthetic phantom OK: PET {petRes.total_mgy:.3f} mGy, "
                           f"CT {ctRes.total_mgy:.3f} mGy")

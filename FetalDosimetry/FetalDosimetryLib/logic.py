@@ -341,7 +341,7 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
             problems.append(f"The PET volume is in {units}; the calculation needs BQML (Bq/mL).")
         if ctMod and ctMod != "CT":
             problems.append(f"The CT volume is a {ctMod} series, not CT.")
-        if petNode is ctNode:
+        if petNode is not None and petNode is ctNode:
             problems.append("The same volume is selected as PET and CT.")
         return problems
 
@@ -437,12 +437,29 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
         rows.append(["Total CT", "", "", "", "", "", "", "", "", f"{ct.total_mgy:.2f}", ""])
         return rows
 
+    PET_TABLE, CT_TABLE = "FetalDosimetry PET (MIRD)", "FetalDosimetry CT (SSDE)"
+
     def writeTables(self, pet, ct):
-        petTable = self._getOrCreateTable("FetalDosimetry PET (MIRD)")
-        ctTable = self._getOrCreateTable("FetalDosimetry CT (SSDE)")
-        self._fillTable(petTable, self.PET_HEADERS, self.petRows(pet))
-        self._fillTable(ctTable, self.CT_HEADERS, self.ctRows(ct))
-        return petTable, ctTable
+        """Result table nodes; a component not computed (None) has its old table removed."""
+        out = []
+        for result, name, headers, rows in ((pet, self.PET_TABLE, self.PET_HEADERS, self.petRows),
+                                            (ct, self.CT_TABLE, self.CT_HEADERS, self.ctRows)):
+            if result is None:
+                old = slicer.mrmlScene.GetFirstNodeByName(name)
+                if old is not None and old.IsA("vtkMRMLTableNode"):
+                    slicer.mrmlScene.RemoveNode(old)
+                out.append(None)
+                continue
+            node = self._getOrCreateTable(name)
+            self._fillTable(node, headers, rows(result))
+            out.append(node)
+        return tuple(out)
+
+    @staticmethod
+    def componentsLabel(pet, ct):
+        if pet is not None and ct is not None:
+            return "PET + CT"
+        return "PET only (internal dose)" if pet is not None else "CT only (external dose)"
 
     @staticmethod
     def _getOrCreateTable(name):
@@ -452,36 +469,45 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
         return node
 
     def exportCsv(self, path, pet, ct):
-        total = pet.total_mgy + ct.total_mgy
+        """CSV of the results; pet or ct may be None when only one component was computed."""
+        petMgy = pet.total_mgy if pet is not None else 0.0
+        ctMgy = ct.total_mgy if ct is not None else 0.0
+        total = petMgy + ctMgy
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             w.writerow(["Fetal dose estimate (uterus as surrogate)"])
-            w.writerow(["D PET (mGy)", f"{pet.total_mgy:.4f}"])
-            w.writerow(["D CT (mGy)", f"{ct.total_mgy:.4f}"])
+            w.writerow(["Components", self.componentsLabel(pet, ct)])
+            if pet is None or ct is None:
+                w.writerow(["Note", "partial estimate: only one component was computed"])
+            w.writerow(["D PET (mGy)", f"{petMgy:.4f}" if pet is not None else "not computed"])
+            w.writerow(["D CT (mGy)", f"{ctMgy:.4f}" if ct is not None else "not computed"])
             w.writerow(["D total (mGy)", f"{total:.4f}"])
-            w.writerow(["CT fraction", f"{ct.total_mgy / total:.3f}" if total else ""])
-            w.writerow([])
-            w.writerow(["PET component (MIRD)"])
-            w.writerow(["Target", pet.target, "V (mL)", f"{pet.target_volume_ml:.3f}",
-                        "mass (g)", f"{pet.target_mass_g:.2f}",
-                        "lambda (1/s)", f"{pet.decay_constant_per_s:.6e}",
-                        "uptake time (min)", f"{pet.uptake_time_min:.2f}",
-                        "back-correction factor", f"{pet.uptake_factor:.4f}"])
-            w.writerow(self.PET_HEADERS)
-            w.writerows(self.petRows(pet))
-            if pet.missing_s:
-                w.writerow(["Sources without S value (not included)", *pet.missing_s])
-            w.writerow([])
-            w.writerow(["CT component (SSDE)"])
-            we = ct.water_eq_central
-            w.writerow(["Uterus z range (mm)", f"{ct.target_range[0]:.2f}", f"{ct.target_range[1]:.2f}",
-                        "central slice S (mm)", f"{ct.central_s:.2f}"])
-            w.writerow(["Body area (cm2)", f"{we.area_cm2:.1f}", "mean HU", f"{we.mean_hu:.1f}",
-                        "Aw (cm2)", f"{we.aw_cm2:.1f}",
-                        "Dw central (cm)", f"{we.dw_cm:.2f}", "Dw mean over uterus (cm)",
-                        f"{ct.dw_mean_cm:.2f}", "CTDI phantom (cm)", ct.phantom_cm])
-            w.writerow(self.CT_HEADERS)
-            w.writerows(self.ctRows(ct))
+            if pet is not None and ct is not None:
+                w.writerow(["CT fraction", f"{ctMgy / total:.3f}" if total else ""])
+            if pet is not None:
+                w.writerow([])
+                w.writerow(["PET component (MIRD)"])
+                w.writerow(["Target", pet.target, "V (mL)", f"{pet.target_volume_ml:.3f}",
+                            "mass (g)", f"{pet.target_mass_g:.2f}",
+                            "lambda (1/s)", f"{pet.decay_constant_per_s:.6e}",
+                            "uptake time (min)", f"{pet.uptake_time_min:.2f}",
+                            "back-correction factor", f"{pet.uptake_factor:.4f}"])
+                w.writerow(self.PET_HEADERS)
+                w.writerows(self.petRows(pet))
+                if pet.missing_s:
+                    w.writerow(["Sources without S value (not included)", *pet.missing_s])
+            if ct is not None:
+                w.writerow([])
+                w.writerow(["CT component (SSDE)"])
+                we = ct.water_eq_central
+                w.writerow(["Uterus z range (mm)", f"{ct.target_range[0]:.2f}",
+                            f"{ct.target_range[1]:.2f}", "central slice S (mm)", f"{ct.central_s:.2f}"])
+                w.writerow(["Body area (cm2)", f"{we.area_cm2:.1f}", "mean HU", f"{we.mean_hu:.1f}",
+                            "Aw (cm2)", f"{we.aw_cm2:.1f}",
+                            "Dw central (cm)", f"{we.dw_cm:.2f}", "Dw mean over uterus (cm)",
+                            f"{ct.dw_mean_cm:.2f}", "CTDI phantom (cm)", ct.phantom_cm])
+                w.writerow(self.CT_HEADERS)
+                w.writerows(self.ctRows(ct))
             w.writerow([])
             w.writerow(["Limitations"])
             for item in LIMITATIONS:
@@ -534,87 +560,143 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
         return f"<table width='100%' cellspacing='0' cellpadding='2' class='kv'>{rows}</table>"
 
     def reportHtml(self, pet, ct, meta, withImage):
-        total = pet.total_mgy + ct.total_mgy
-        frac = f"{100 * ct.total_mgy / total:.0f} %" if total else "–"
-        we = ct.water_eq_central
+        """HTML of the PDF report; pet or ct may be None when only one component was computed."""
+        hasPet, hasCt = pet is not None, ct is not None
+        petMgy = pet.total_mgy if hasPet else 0.0
+        ctMgy = ct.total_mgy if hasCt else 0.0
+        total = petMgy + ctMgy
         date = meta.get("Date", "")
-
-        # ---- PET table
-        petRows = []
-        selfNote = ""
-        for r in pet.sources:
-            name = r.source + (" *" if r.self_dose and r.s_used != r.s_table else "")
-            petRows.append([name, f"{r.volume_ml:.1f}", f"{r.concentration_bq_ml:,.0f}",
-                            f"{r.activity_mbq:.3f}", f"{r.activity_injection_mbq:.3f}",
-                            f"{r.cumulated_mbq_s:,.0f}",
-                            f"{r.s_used:.3e}", f"{r.dose_mgy:.4f}"])
-            if r.self_dose and r.s_used != r.s_table:
-                selfNote = (f"* Self-dose S corrected for mass: {r.s_table:.3e} × "
-                            f"{pet.phantom_target_mass_g:.2f} g (phantom) / "
-                            f"{pet.target_mass_g:.1f} g (patient) = {r.s_used:.3e} mGy/(MBq·s).")
-        petRows.append(["Total", "", "", "", "", "", "", f"{pet.total_mgy:.3f}"])
-        petTable = self._htmlTable(
-            ["Source organ", "Volume (mL)", "C (Bq/mL)", "A scan (MBq)", "A₀ inj. (MBq)",
-             "Ã (MBq·s)", "S (mGy/MBq·s)", "Dose (mGy)"], petRows, "lrrrrrrr",
-            ["19%", "10%", "11%", "10%", "11%", "12%", "14%", "13%"], total=True)
-
-        # ---- CT table
-        ctRows = []
-        for s in ct.series:
-            loc = s.local
-            ratio = (f"{loc.ma_mean_target:.0f} / {loc.ma_mean_series:.0f}"
-                     if loc and loc.modulation_corrected else "n/a")
-            ctRows.append([s.name, f"{max(s.z_range):.0f} to {min(s.z_range):.0f}",
-                           "yes" if s.covers else "no",
-                           f"{loc.ctdivol_series:.2f}" if loc else "–", ratio,
-                           f"{loc.ctdivol_local:.2f}" if loc else "–",
-                           f"{s.ssde_mgy:.2f}" if s.covers else "–"])
-        ctRows.append(["Total", "", "", "", "", "", f"{ct.total_mgy:.2f}"])
-        ctTable = self._htmlTable(
-            ["Acquisition", "Scan range S (mm)", "Covers uterus", "CTDIvol (mGy)",
-             "mA uterus / series", "Local CTDIvol (mGy)", "SSDE (mGy)"], ctRows, "lrcrrrr",
-            ["24%", "17%", "10%", "11%", "14%", "12%", "12%"], total=True)
-        noMa = any(s.covers and s.local and not s.local.modulation_corrected for s in ct.series)
-
-        # ---- blocks
-        study = self._kvTable([(k, v) for k, v in meta.items()
-                               if k != "Date" and not k.startswith("_")])
-        ctParams = self._kvTable([
-            ("Uterus extent (S)", f"{ct.target_range[1]:.1f} to {ct.target_range[0]:.1f} mm"),
-            ("Central slice", f"S = {ct.central_s:.1f} mm"),
-            ("Body area / mean HU", f"{we.area_cm2:.1f} cm² / {we.mean_hu:.1f} HU"),
-            ("Water-equivalent area A<sub>w</sub>", f"{we.aw_cm2:.1f} cm²"),
-            ("D<sub>w</sub> central (mean)", f"{we.dw_cm:.2f} cm ({ct.dw_mean_cm:.2f} cm)"),
-            (f"f(D<sub>w</sub>), {ct.phantom_cm} cm phantom", f"{ct.conversion_factor:.3f}"),
-        ])
-        petParams = self._kvTable([
-            ("Target", f"{pet.target}, {pet.target_volume_ml:.1f} mL ({pet.target_mass_g:.1f} g)"),
-            ("Decay constant λ", f"{pet.decay_constant_per_s:.4e} s⁻¹"),
-            ("Uptake time Δt", (f"{pet.uptake_time_min:.1f} min" + (f" ({meta.get('_timing')})"
-                                if meta.get("_timing") else "")) if pet.uptake_time_min
-             else "not applied"),
-            ("Back-correction e<sup>λΔt</sup>", f"{pet.uptake_factor:.3f}"),
-        ])
-        image = ("<img src='slice.png' width='240'><br><span class='small'>S = "
-                 f"{ct.central_s:.1f} mm. PET (hot scale) fused on CT (W 400 / L 40 HU); "
-                 "<font color='#0096c8'><b>body outline</b></font> used for D<sub>w</sub>; "
-                 "<font color='#00a050'><b>uterus</b></font>.</span>" if withImage else "")
-        warnings = list(ct.warnings)
-        if pet.missing_s:
-            warnings.append("Sources without S value, not included: " + ", ".join(pet.missing_s))
-        if noMa:
-            warnings.append("No per-slice tube current for at least one acquisition: its "
-                            "series CTDIvol was used without modulation correction.")
-        warnHtml = "".join(f"<p class='warn'>⚠ {w}</p>" for w in warnings)
-        verdict = ("below the ~100 mGy threshold for deterministic effects" if total < 100 else
-                   "<font color='#b00000'>at or above the ~100 mGy threshold for deterministic "
-                   "effects</font>")
-        limits = "".join(f"<li>{x}</li>" for x in LIMITATIONS)
-        refs = "".join(f"<li>{r}</li>" for r in REFERENCES)
+        components = self.componentsLabel(pet, ct)
 
         def h(text):
             return (f"<p style='font-size:10.5pt; font-weight:bold; color:{self.TEAL}; "
                     f"margin-top:12px; margin-bottom:4px;'>{text}</p>")
+
+        def card(title, value, width):
+            return (f"<td width='{width}' bgcolor='{self.TEAL_LIGHT}'><span style='font-size:7pt;'>"
+                    f"{title}</span><br><span style='font-size:12pt; font-weight:bold; "
+                    f"color:{self.TEAL};'>{value}</span></td>")
+
+        warnings, sections, number = [], [], 0
+
+        # ---- PET section
+        petParams = ""
+        if hasPet:
+            petRows, selfNote = [], ""
+            for r in pet.sources:
+                name = r.source + (" *" if r.self_dose and r.s_used != r.s_table else "")
+                petRows.append([name, f"{r.volume_ml:.1f}", f"{r.concentration_bq_ml:,.0f}",
+                                f"{r.activity_mbq:.3f}", f"{r.activity_injection_mbq:.3f}",
+                                f"{r.cumulated_mbq_s:,.0f}", f"{r.s_used:.3e}", f"{r.dose_mgy:.4f}"])
+                if r.self_dose and r.s_used != r.s_table:
+                    selfNote = (f"* Self-dose S corrected for mass: {r.s_table:.3e} × "
+                                f"{pet.phantom_target_mass_g:.2f} g (phantom) / "
+                                f"{pet.target_mass_g:.1f} g (patient) = {r.s_used:.3e} mGy/(MBq·s).")
+            petRows.append(["Total", "", "", "", "", "", "", f"{pet.total_mgy:.3f}"])
+            petTable = self._htmlTable(
+                ["Source organ", "Volume (mL)", "C (Bq/mL)", "A scan (MBq)", "A₀ inj. (MBq)",
+                 "Ã (MBq·s)", "S (mGy/MBq·s)", "Dose (mGy)"], petRows, "lrrrrrrr",
+                ["19%", "10%", "11%", "10%", "11%", "12%", "14%", "13%"], total=True)
+            petParams = self._kvTable([
+                ("Target", f"{pet.target}, {pet.target_volume_ml:.1f} mL ({pet.target_mass_g:.1f} g)"),
+                ("Decay constant λ", f"{pet.decay_constant_per_s:.4e} s⁻¹"),
+                ("Uptake time Δt", (f"{pet.uptake_time_min:.1f} min" + (f" ({meta.get('_timing')})"
+                                    if meta.get("_timing") else "")) if pet.uptake_time_min
+                 else "not applied"),
+                ("Back-correction e<sup>λΔt</sup>", f"{pet.uptake_factor:.3f}"),
+            ])
+            if pet.missing_s:
+                warnings.append("Sources without S value, not included: " + ", ".join(pet.missing_s))
+            number += 1
+            sections.append(f"""{h(f"{number} · Internal dose from PET (MIRD)")}
+{petTable}
+<p class='small'>A = C·V at the PET reference time; A₀ = A·e<sup>λΔt</sup> at injection;
+Ã = A₀/λ (instantaneous uptake at injection, physical decay only); D = Σ Ã·S(uterus ← source).
+{selfNote}</p>""")
+
+        # ---- CT section
+        ctParams, figure = "", ""
+        if hasCt:
+            we = ct.water_eq_central
+            ctRows = []
+            for s in ct.series:
+                loc = s.local
+                ratio = (f"{loc.ma_mean_target:.0f} / {loc.ma_mean_series:.0f}"
+                         if loc and loc.modulation_corrected else "n/a")
+                ctRows.append([s.name, f"{max(s.z_range):.0f} to {min(s.z_range):.0f}",
+                               "yes" if s.covers else "no",
+                               f"{loc.ctdivol_series:.2f}" if loc else "–", ratio,
+                               f"{loc.ctdivol_local:.2f}" if loc else "–",
+                               f"{s.ssde_mgy:.2f}" if s.covers else "–"])
+            ctRows.append(["Total", "", "", "", "", "", f"{ct.total_mgy:.2f}"])
+            ctTable = self._htmlTable(
+                ["Acquisition", "Scan range S (mm)", "Covers uterus", "CTDIvol (mGy)",
+                 "mA uterus / series", "Local CTDIvol (mGy)", "SSDE (mGy)"], ctRows, "lrcrrrr",
+                ["24%", "17%", "10%", "11%", "14%", "12%", "12%"], total=True)
+            ctParams = self._kvTable([
+                ("Uterus extent (S)", f"{ct.target_range[1]:.1f} to {ct.target_range[0]:.1f} mm"),
+                ("Central slice", f"S = {ct.central_s:.1f} mm"),
+                ("Body area / mean HU", f"{we.area_cm2:.1f} cm² / {we.mean_hu:.1f} HU"),
+                ("Water-equivalent area A<sub>w</sub>", f"{we.aw_cm2:.1f} cm²"),
+                ("D<sub>w</sub> central (mean)", f"{we.dw_cm:.2f} cm ({ct.dw_mean_cm:.2f} cm)"),
+                (f"f(D<sub>w</sub>), {ct.phantom_cm} cm phantom", f"{ct.conversion_factor:.3f}"),
+            ])
+            warnings.extend(ct.warnings)
+            if any(s.covers and s.local and not s.local.modulation_corrected for s in ct.series):
+                warnings.append("No per-slice tube current for at least one acquisition: its "
+                                "series CTDIvol was used without modulation correction.")
+            number += 1
+            sections.append(f"""{h(f"{number} · External dose from CT (SSDE)")}
+{ctTable}
+<p class='small'>Local CTDIvol = CTDIvol × mean mA over the uterus slices / mean mA over the
+acquisition (DICOM 0018,1151). SSDE = f(D<sub>w</sub>) × local CTDIvol (AAPM Reports 204 and 220),
+uncertainty about ±25 %. Acquisitions that do not cover the uterus are not summed.</p>""")
+            caption = ("PET (hot scale) fused on CT (W 400 / L 40 HU)" if hasPet
+                       else "CT (W 400 / L 40 HU)")
+            image = ("<img src='slice.png' width='240'><br><span class='small'>S = "
+                     f"{ct.central_s:.1f} mm. {caption}; "
+                     "<font color='#0096c8'><b>body outline</b></font> used for D<sub>w</sub>; "
+                     "<font color='#00a050'><b>uterus</b></font>.</span>" if withImage else "")
+            number += 1
+            figure = f"""<p style='page-break-before: always; font-size:10.5pt; font-weight:bold;
+ color:{self.TEAL}; margin-bottom:6px;'>{number} · Central uterus slice and size correction</p>
+<table width='100%' cellspacing='0' cellpadding='0'><tr>
+ <td width='50%' valign='top'>{image}</td>
+ <td width='4%'></td>
+ <td width='46%' valign='top'>{ctParams}<p class='small'>D<sub>w</sub> (AAPM 220): body = HU &gt; −500,
+ largest connected component (table removed), holes filled; A<sub>w</sub> = Σ(HU/1000 + 1)·pixel
+ area; D<sub>w</sub> = 2√(A<sub>w</sub>/π). f(D<sub>w</sub>) from the AAPM 204 exponential fit.</p></td>
+</tr></table>"""
+
+        # ---- head
+        if hasPet and hasCt:
+            subtitle = "PET/CT in pregnancy · MIRD + SSDE · uterus as fetal surrogate"
+            frac = f"{100 * ctMgy / total:.0f} %" if total else "–"
+            cards = (card("PET · INTERNAL (MIRD)", f"{petMgy:.2f} mGy", "23%")
+                     + card("CT · EXTERNAL (SSDE)", f"{ctMgy:.2f} mGy", "23%")
+                     + card("CT SHARE", frac, "23%"))
+            totalTitle = "ESTIMATED FETAL DOSE"
+            partial = ""
+        else:
+            only = "PET" if hasPet else "CT"
+            missing = "CT (external)" if hasPet else "PET (internal)"
+            subtitle = (f"{'PET · MIRD' if hasPet else 'CT · SSDE'} only · uterus as fetal surrogate")
+            cards = card(f"{only} · {'INTERNAL (MIRD)' if hasPet else 'EXTERNAL (SSDE)'}",
+                         f"{total:.2f} mGy", "35%") + card("NOT COMPUTED", missing, "34%")
+            totalTitle = f"FETAL DOSE · {only} ONLY"
+            partial = (f"<p class='warn'>Partial estimate: only the {only} component was computed. "
+                       f"The {missing} dose is not included.</p>")
+        verdict = ("below the ~100 mGy threshold for deterministic effects" if total < 100 else
+                   "<font color='#b00000'>at or above the ~100 mGy threshold for deterministic "
+                   "effects</font>")
+        warnHtml = partial + "".join(f"<p class='warn'>⚠ {w}</p>" for w in warnings)
+        study = self._kvTable([("Components", components)]
+                              + [(k, v) for k, v in meta.items()
+                                 if k != "Date" and not k.startswith("_")])
+        rightTitle, rightBlock = (("Internal dose parameters", petParams) if hasPet
+                                  else ("External dose parameters", ctParams))
+        limits = "".join(f"<li>{x}</li>" for x in LIMITATIONS)
+        refs = "".join(f"<li>{r}</li>" for r in REFERENCES)
 
         return f"""
 <html><head><style>
@@ -628,22 +710,17 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
 
 <table width='100%' cellspacing='0' cellpadding='0'><tr>
  <td><span style='font-size:17pt; font-weight:bold; color:{self.TEAL};'>Fetal Dose Estimate</span><br>
-  <span class='small'>PET/CT in pregnancy · MIRD + SSDE · uterus as fetal surrogate</span></td>
+  <span class='small'>{subtitle}</span></td>
  <td align='right' class='small'>Report date<br><b>{date}</b></td>
 </tr></table>
 <hr>
 
 <table width='100%' cellspacing='3' cellpadding='7'><tr>
  <td width='31%' bgcolor='{self.TEAL}'><font color='white'>
-  <span style='font-size:7pt;'>ESTIMATED FETAL DOSE</span><br>
+  <span style='font-size:7pt;'>{totalTitle}</span><br>
   <span style='font-size:17pt; font-weight:bold;'>{total:.2f}</span>
   <span style='font-size:10pt;'> mGy</span></font></td>
- <td width='23%' bgcolor='{self.TEAL_LIGHT}'><span style='font-size:7pt;'>PET · INTERNAL (MIRD)</span><br>
-  <span style='font-size:12pt; font-weight:bold; color:{self.TEAL};'>{pet.total_mgy:.2f} mGy</span></td>
- <td width='23%' bgcolor='{self.TEAL_LIGHT}'><span style='font-size:7pt;'>CT · EXTERNAL (SSDE)</span><br>
-  <span style='font-size:12pt; font-weight:bold; color:{self.TEAL};'>{ct.total_mgy:.2f} mGy</span></td>
- <td width='23%' bgcolor='{self.TEAL_LIGHT}'><span style='font-size:7pt;'>CT SHARE</span><br>
-  <span style='font-size:12pt; font-weight:bold; color:{self.TEAL};'>{frac}</span></td>
+ {cards}
 </tr></table>
 <p class='small'>The estimate is {verdict}.</p>
 {warnHtml}
@@ -651,29 +728,11 @@ class FetalDosimetryLogic(ScriptedLoadableModuleLogic):
 <table width='100%' cellspacing='0' cellpadding='0'><tr>
  <td width='52%'>{h("Study")}{study}</td>
  <td width='4%'></td>
- <td width='44%'>{h("Internal dose parameters")}{petParams}</td>
+ <td width='44%'>{h(rightTitle)}{rightBlock}</td>
 </tr></table>
 
-{h("1 · Internal dose from PET (MIRD)")}
-{petTable}
-<p class='small'>A = C·V at the PET reference time; A₀ = A·e<sup>λΔt</sup> at injection;
-Ã = A₀/λ (instantaneous uptake at injection, physical decay only); D = Σ Ã·S(uterus ← source).
-{selfNote}</p>
-
-{h("2 · External dose from CT (SSDE)")}
-{ctTable}
-<p class='small'>Local CTDIvol = CTDIvol × mean mA over the uterus slices / mean mA over the
-acquisition (DICOM 0018,1151). SSDE = f(D<sub>w</sub>) × local CTDIvol (AAPM Reports 204 and 220),
-uncertainty about ±25 %. Acquisitions that do not cover the uterus are not summed.</p>
-<p style='page-break-before: always; font-size:10.5pt; font-weight:bold; color:{self.TEAL};
- margin-bottom:6px;'>3 · Central uterus slice and size correction</p>
-<table width='100%' cellspacing='0' cellpadding='0'><tr>
- <td width='50%' valign='top'>{image}</td>
- <td width='4%'></td>
- <td width='46%' valign='top'>{ctParams}<p class='small'>D<sub>w</sub> (AAPM 220): body = HU &gt; −500,
- largest connected component (table removed), holes filled; A<sub>w</sub> = Σ(HU/1000 + 1)·pixel
- area; D<sub>w</sub> = 2√(A<sub>w</sub>/π). f(D<sub>w</sub>) from the AAPM 204 exponential fit.</p></td>
-</tr></table>
+{"".join(sections)}
+{figure}
 
 {h("Limitations")}<ul class='small'>{limits}</ul>
 {h("References")}<ol class='small'>{refs}</ol>
@@ -683,9 +742,10 @@ not a medical device. Results must be reviewed by a qualified medical physicist.
 </body></html>"""
 
     def exportPdf(self, path, pet, ct, meta, withImage=True):
-        """Write the PDF report (Qt rich-text document printed to an A4 PDF)."""
+        """Write the PDF report (Qt rich-text document printed to an A4 PDF).
+        pet or ct may be None when only one component was computed."""
         import qt
-        image = self.rgbToQImage(ct.central_rgb) if withImage else None
+        image = self.rgbToQImage(ct.central_rgb) if (withImage and ct is not None) else None
         printer = qt.QPrinter(qt.QPrinter.HighResolution)
         printer.setOutputFormat(qt.QPrinter.PdfFormat)
         printer.setPageSize(qt.QPageSize(qt.QPageSize.A4))
