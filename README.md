@@ -89,9 +89,9 @@ extension folder.)
 
 ![Sample Data: Fetal Dosimetry category](docs/images/tutorial_1_sample_data.png)
 
-**2. Images and radiopharmaceutical.** Open **Fetal Dosimetry**. The PET and the CT fields are
-filled automatically (by DICOM modality, or by the values: a CT has air near −1000 HU). Keep
-*F-18*. The phantom has no DICOM header, so the uptake time Δt stays at the default 60 min;
+**2. Images and radiopharmaceutical.** Open **Fetal Dosimetry**. Keep **Dose components** on
+*PET + CT*. The PET and the CT fields are filled automatically (by DICOM modality, or by the
+values: a CT has air near −1000 HU). Keep *F-18*. The phantom has no DICOM header, so the uptake time Δt stays at the default 60 min;
 with patient data it is read from the PET header.
 
 ![Steps 1 and 2](docs/images/tutorial_2_images_radiopharmaceutical.png)
@@ -116,8 +116,15 @@ limitations and the references. See [docs/example_report.pdf](docs/example_repor
 
 ![PDF report, first page](docs/images/tutorial_5_report.png)
 
+**6. One component only (optional).** Select *CT only* (for example a pregnant patient who had
+a CT without PET) or *PET only* in **Dose components** and compute again. The panel shows only
+the inputs that component needs, and the results, CSV and PDF report are marked as a partial
+estimate. With the phantom, *CT only* gives the 6.45 mGy of the CT part above.
+
+![CT only](docs/images/tutorial_6_ct_only.png)
+
 **Saving the work.** *File → Save Data* stores the images, the results tables and the module's
-choices (volumes, radionuclide, Δt, sources, CT acquisitions) in the scene. Loading the scene
+choices (dose components, volumes, radionuclide, Δt, sources, CT acquisitions) in the scene. Loading the scene
 later restores the panel as it was.
 
 ## Module: Fetal Dosimetry (category *Nuclear Medicine*)

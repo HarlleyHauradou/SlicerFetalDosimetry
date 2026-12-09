@@ -343,11 +343,13 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self.detailForm.addRow(key + ":", value)
         rl.addLayout(self.detailForm)
 
-        rl.addWidget(self._subtitle("Internal dose from PET (MIRD) · S in mGy/(MBq·s)"))
+        self.petResultTitle = self._subtitle("Internal dose from PET (MIRD) · S in mGy/(MBq·s)")
+        rl.addWidget(self.petResultTitle)
         self.petResultTable = self._resultTable(
             ["Source", "V (mL)", "A₀ (MBq)", "Ã (MBq·s)", "S", "D (mGy)"])
         rl.addWidget(self.petResultTable)
-        rl.addWidget(self._subtitle("External dose from CT (SSDE) · CTDI in mGy"))
+        self.ctResultTitle = self._subtitle("External dose from CT (SSDE) · CTDI in mGy")
+        rl.addWidget(self.ctResultTitle)
         self.ctResultTable = self._resultTable(
             ["Acquisition", "Covers", "CTDIvol", "mA ut./ser.", "CTDI local", "SSDE (mGy)"])
         rl.addWidget(self.ctResultTable)
@@ -1093,6 +1095,8 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         d = self.details
         for value in d.values():
             value.text = "–"
+        d["Target"].text = self.targetCombo.currentText or "–"
+        d["Uptake time"].text = "not used (CT only)" if not p else "–"
         if p:
             d["Target"].text = f"{p.target}, {p.target_volume_ml:.1f} mL ({p.target_mass_g:.1f} g)"
             d["Uptake time"].text = (f"{p.uptake_time_min:.1f} min, factor ×{p.uptake_factor:.3f}"
@@ -1113,6 +1117,7 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                         f"{r.s_used:.3e}", f"{r.dose_mgy:.4f}"] for r in p.sources]
             petRows.append(["Total", "", "", "", "", f"{p.total_mgy:.3f}"])
         self._fillResultTable(self.petResultTable, petRows)
+        self.petResultTitle.visible = self.petResultTable.visible = p is not None
         ctRows = []
         if c:
             for s in c.series:
@@ -1125,6 +1130,10 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                                f"{s.ssde_mgy:.2f}" if s.covers else "–"])
             ctRows.append(["Total", "", "", "", "", f"{c.total_mgy:.2f}"])
         self._fillResultTable(self.ctResultTable, ctRows)
+        self.ctResultTitle.visible = self.ctResultTable.visible = c is not None
+        for key in ("Uterus extent (S)", "Central slice", "Body area / mean HU", "Aw / Dw",
+                    "f (CTDI phantom)"):
+            self.detailForm.labelForField(d[key]).visible = d[key].visible = c is not None
 
         warn = []
         if not (p and c):
