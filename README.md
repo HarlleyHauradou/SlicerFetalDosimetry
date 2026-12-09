@@ -18,7 +18,7 @@ License: Apache 2.0. Research and education tool, not a medical device.
 
 ![screenshot](docs/images/screenshot.png)
 
-*Screenshot: built-in test phantom (Advanced → Load test phantom).*
+*Screenshot: the test phantom from Sample Data (see the tutorial below).*
 
 ## Installation (from this repository)
 
@@ -76,6 +76,49 @@ To try it without patient data, open **Advanced → Load test phantom** and clic
 
 With git, run `git pull` in the repository folder; with the ZIP, replace the folder with the
 new one at the same place. Restart Slicer afterwards.
+
+## Tutorial (test phantom, about 5 minutes)
+
+The tutorial uses the synthetic phantom shipped with the extension: an elliptical body with a
+fat layer and a table, a uterus, a urinary bladder and a gallbladder. No patient data is needed.
+
+**1. Load the phantom.** Open the **Sample Data** module and click **FetalPhantom** in the
+*Fetal Dosimetry* category. Slicer downloads the PET (Bq/mL), the CT (HU) and the segmentation.
+(Offline: *Fetal Dosimetry → Advanced → Load test phantom* loads the same files from the
+extension folder.)
+
+![Sample Data: Fetal Dosimetry category](docs/images/tutorial_1_sample_data.png)
+
+**2. Images and radiopharmaceutical.** Open **Fetal Dosimetry**. The PET and the CT fields are
+filled automatically (by DICOM modality, or by the values: a CT has air near −1000 HU). Keep
+*F-18*. The phantom has no DICOM header, so the uptake time Δt stays at the default 60 min;
+with patient data it is read from the PET header.
+
+![Steps 1 and 2](docs/images/tutorial_2_images_radiopharmaceutical.png)
+
+**3. Target and source organs; CT acquisitions.** The uterus is the target and the urinary
+bladder a source; the gallbladder has no S value and is left out. In step 4 the first row comes
+from the CT volume: type its CTDIvol (5 mGy for the phantom) and add a second acquisition, for
+example a thorax CT from 0 to −100 mm with CTDIvol 10 mGy, to see an acquisition that does not
+cover the uterus.
+
+![Steps 3 and 4](docs/images/tutorial_3_sources_ct.png)
+
+**4. Compute.** Click **Compute fetal dose**. The results show the fetal dose and its PET and
+CT parts, the size correction (A<sub>w</sub>, D<sub>w</sub>, f) and both tables; the thorax CT
+is reported as not covering the uterus and is not summed.
+
+![Results](docs/images/tutorial_4_results.png)
+
+**5. Report.** Click **Export PDF report…** (or **Export CSV…**). The PDF lists the inputs,
+both components, the central uterus slice with the PET/CT fusion and the outlines used, the
+limitations and the references. See [docs/example_report.pdf](docs/example_report.pdf).
+
+![PDF report, first page](docs/images/tutorial_5_report.png)
+
+**Saving the work.** *File → Save Data* stores the images, the results tables and the module's
+choices (volumes, radionuclide, Δt, sources, CT acquisitions) in the scene. Loading the scene
+later restores the panel as it was.
 
 ## Module: Fetal Dosimetry (category *Nuclear Medicine*)
 
