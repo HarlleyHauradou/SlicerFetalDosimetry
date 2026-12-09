@@ -208,16 +208,19 @@ This software is for research and education. It is not a medical device.
 
 ## Data sources and licensing
 
-| File | Content | Source |
-|---|---|---|
-| `s_factors/F-18.csv` | $S(\text{uterus} \leftarrow \text{source})$ for 18F | OpenDose, ICRP 110 adult female (Chauvin et al., J Nucl Med 2020;61:1514) |
-| `radionuclides.csv` | physical half-lives | ICRP Publication 107 |
-| `phantom_icrp110_af.csv` | organ masses | OpenDose phantom (uterus), ICRP 89 reference adult female (others) |
+| File | Content | Source | License |
+|---|---|---|---|
+| `s_factors/F-18.csv` | $S(\text{uterus} \leftarrow \text{source})$ for 18F | [OpenDose](https://opendose.org), ICRP 110 adult female (Chauvin et al., J Nucl Med 2020;61:1514) | [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) |
+| `radionuclides.csv` | physical half-lives | ICRP Publication 107 | Apache 2.0 |
+| `phantom_icrp110_af.csv` | organ masses | ICRP 89 reference adult female; uterus mass of the OpenDose phantom | Apache 2.0 |
 
-The S values are a handful of numerical values taken from the OpenDose database and are
-redistributed with attribution. Please cite OpenDose when you publish results.
-If the OpenDose terms of use require otherwise, the table can be removed and users can
-download it from opendose.org and load it under *Advanced*.
+The S values are reproduced unchanged from the OpenDose database, whose content is licensed
+under [CC BY-SA 4.0](https://opendose.polsl.pl/licence/); `s_factors/F-18.csv` keeps that
+license (the self-dose mass correction is applied by the module at run time and is not stored).
+Please cite OpenDose (Chauvin et al., J Nucl Med 2020;61:1514,
+[doi:10.2967/jnumed.119.240366](https://doi.org/10.2967/jnumed.119.240366)) when you publish
+results. As stated by OpenDose, these data are intended for research and education, not for the
+clinical management of patients.
 
 ## Tests
 
@@ -242,4 +245,6 @@ Inside Slicer: Developer mode → module panel → *Reload and Test*.
 
 ## License
 
-Apache 2.0, see [LICENSE.txt](LICENSE.txt).
+The code is licensed under Apache 2.0, see [LICENSE.txt](LICENSE.txt). The S-value table
+`FetalDosimetry/Resources/Data/s_factors/F-18.csv` is licensed under CC BY-SA 4.0 (see
+*Data sources and licensing*).
