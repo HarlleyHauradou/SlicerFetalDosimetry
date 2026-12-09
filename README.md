@@ -1,12 +1,20 @@
-# SlicerFetalDosimetry
+# Fetal Dosimetry
 
-3D Slicer extension that estimates the absorbed dose to the fetus of a pregnant patient
-undergoing **18F-FDG PET/CT**, using the **uterus as a surrogate for the fetus**
+**Fetal Dosimetry** is a 3D Slicer extension that estimates the radiation dose received by the
+fetus when a pregnant patient undergoes a PET/CT scan. It adds the dose from the injected
+radiotracer (PET) and from the CT, using the **uterus as a surrogate for the fetus**
 (Russell et al. 1997; ICRP 84):
 
 ```math
 D_\text{fetus} \approx D_\text{uterus} = \underbrace{D_\text{PET}}_\text{internal, MIRD} + \underbrace{D_\text{CT}}_\text{external, SSDE}
 ```
+
+Modules:
+
+- **Fetal Dosimetry**: computes the uterine dose from a PET (Bq/mL), a CT and an organ
+  segmentation, and exports the result as CSV and as a PDF report.
+
+License: Apache 2.0. Research and education tool, not a medical device.
 
 ![screenshot](docs/images/screenshot.png)
 
