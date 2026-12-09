@@ -160,13 +160,24 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         # ---------------- 1. images
         box = _section(self.layout, "1. Images")
         form = qt.QFormLayout(box)
-        self.componentsCombo = qt.QComboBox()
-        for text, key in (("PET + CT", "both"), ("PET only (internal dose, MIRD)", "pet"),
-                          ("CT only (external dose, SSDE)", "ct")):
-            self.componentsCombo.addItem(text, key)
-        self.componentsCombo.setToolTip("Which dose components to compute. With one component the "
-                                        "result is a partial estimate of the fetal dose.")
-        form.addRow("Dose components:", self.componentsCombo)
+        # dose components: one horizontal row of radio buttons
+        componentsRow = qt.QHBoxLayout()
+        self.componentsGroup = qt.QButtonGroup(box)
+        self.componentButtons = {}
+        for text, key, tip in (
+                ("PET + CT", "both", "Internal dose from the PET (MIRD) plus external dose from the CT "
+                                     "(SSDE)."),
+                ("PET only", "pet", "Internal dose from the PET only (MIRD). Partial estimate."),
+                ("CT only", "ct", "External dose from the CT only (SSDE), e.g. a CT without PET. "
+                                  "Partial estimate.")):
+            button = qt.QRadioButton(text)
+            button.setToolTip(tip)
+            self.componentsGroup.addButton(button)
+            self.componentButtons[key] = button
+            componentsRow.addWidget(button)
+        componentsRow.addStretch(1)
+        self.componentButtons["both"].checked = True
+        form.addRow("Dose components:", componentsRow)
         self.petSelector = _nodeSelector(["vtkMRMLScalarVolumeNode"],
                                          "PET volume in activity concentration (Bq/mL, BQML units).")
         self.petLabel = qt.QLabel("PET (Bq/mL):")
@@ -381,9 +392,11 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.exportCsvButton.connect("clicked()", self.onExportCsv)
         self.exportPdfButton.connect("clicked()", self.onExportPdf)
 
-        self.componentsCombo.connect("currentIndexChanged(int)", lambda i: self.onComponentsChanged())
+        for button in self.componentButtons.values():
+            button.connect("toggled(bool)", lambda on: on and self.onComponentsChanged())
         save = lambda *args: self.updateParameterNodeFromGUI()
-        self.componentsCombo.connect("currentIndexChanged(int)", save)
+        for button in self.componentButtons.values():
+            button.connect("toggled(bool)", lambda on: on and self.updateParameterNodeFromGUI())
         for selector in (self.petSelector, self.ctSelector, self.segSelector):
             selector.connect("currentNodeChanged(vtkMRMLNode*)", save)
         self.nuclideCombo.connect("currentTextChanged(QString)", save)
@@ -421,7 +434,10 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     # ---------------------------------------------------------- dose components
     def components(self):
-        return self.componentsCombo.currentData or "both"
+        return next((key for key, b in self.componentButtons.items() if b.checked), "both")
+
+    def setComponents(self, key):
+        self.componentButtons.get(key, self.componentButtons["both"]).checked = True
 
     def usesPet(self):
         return self.components() in ("both", "pet")
@@ -497,8 +513,7 @@ class FetalDosimetryWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 node = p.GetNodeReference(role)
                 if node is not None:
                     selector.setCurrentNode(node)
-            idx = self.componentsCombo.findData(p.GetParameter("Components") or "both")
-            self.componentsCombo.currentIndex = max(idx, 0)
+            self.setComponents(p.GetParameter("Components") or "both")
             self.onComponentsChanged()
             self.nuclideCombo.setCurrentText(p.GetParameter("Radionuclide") or "F-18")
             self.customSPath.currentPath = p.GetParameter("CustomSTable")
